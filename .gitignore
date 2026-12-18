@@ -1,0 +1,25 @@
+# 隐私密钥（绝对禁止提交！）
+.env
+*.ini
+
+# Python 虚拟环境与缓存
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# 本地行情数据库、Parquet 数据湖与日志（换机后用命令重建）
+data/
+logs/
+output/
+*.db
+*.sqlite
+*.sqlite3
+*.parquet
+
+# 系统与编辑器文件
+.DS_Store
+.idea/
+.vscode/
