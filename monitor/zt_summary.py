@@ -18,13 +18,14 @@ from config import BASE_DIR
 from monitor.market_scanner import TdxMetaCache
 
 OVERRIDES_FILE = BASE_DIR / "data" / "custom_theme_overrides.json"
+GURU_THEME_TAGS_FILE = BASE_DIR / "data" / "guru_theme_tags.json"
 
 # 主线题材归并词典（严格按“游资热门优先级”从高到低排列，由当日涨停群体重合度自然投票决定）
 THEME_MERGE_RULES: list[tuple[str, tuple[str, ...]]] = [
     ("AI应用/DeepSeek", ("DeepSeek", "deepseek", "智谱AI", "AIGC", "ChatGPT", "Sora", "AI智能体", "AI应用", "大模型", "词元经济", "腾讯混元", "文心一言", "豆包", "AI语料", "云计算", "算力租赁", "数据要素", "数据确权", "智慧政务", "东数西算")),
     ("华为概念", ("华为概念", "华为鸿蒙", "鸿蒙", "华为海思", "华为昇腾", "昇腾", "华为算力", "华为鲲鹏", "华为盘古", "华为汽车")),
     ("机器人", ("宇树", "机器人", "人形", "减速器", "丝杠", "机器视觉", "外骨骼", "传感器", "精密传动", "灵巧手")),
-    ("量子科技/AI安全", ("量子", "网安", "信息安全", "网络安全", "密码", "数据安全", "信创")),
+    ("量子科技/AI安全", ("量子", "后量子密码", "抗量子密码", "AI安全", "网安", "信息安全", "网络安全", "密码", "数据安全", "信创", "托管安全", "零信任", "数字认证", "信安", "加密")),
     ("海南自贸", ("海南", "自贸港")),
     ("AI终端/消费电子", ("AI眼镜", "端侧", "消费电子", "声学", "智能穿戴", "无线耳机", "苹果概念", "AI手机")),
     ("芯片/半导体", ("芯片", "半导体", "存储", "先进封装", "光刻", "晶圆", "PCB", "集成电路", "摩尔线程", "碳化硅", "MLCC")),
@@ -88,21 +89,78 @@ def delete_theme_override(code6: str, path: Path = OVERRIDES_FILE) -> dict[str, 
     return data
 
 
+def load_guru_theme_tags(path: Path = GURU_THEME_TAGS_FILE) -> dict[str, str]:
+    """读取由每日大神复盘沉淀的 {6位代码: 标准主线名} 字典（第一顺位归类库）."""
+    if not path.exists():
+        return {}
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            raw = json.load(f)
+        out: dict[str, str] = {}
+        for k, v in raw.items():
+            theme = v.get("theme", "") if isinstance(v, dict) else str(v)
+            theme = str(theme).strip()
+            if theme in STANDARD_THEMES:
+                out[str(k).strip().split(".")[0]] = theme
+        return out
+    except Exception:
+        return {}
+
+
+def save_guru_theme_tags(
+    updates: dict[str, dict | str],
+    source: str = "",
+    path: Path = GURU_THEME_TAGS_FILE,
+) -> dict[str, dict]:
+    """增量合并保存大神复盘归类标签（严格校验标准主线名，幂等更新）."""
+    existing: dict[str, dict] = {}
+    if path.exists():
+        try:
+            with path.open("r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                existing = raw
+        except Exception:
+            existing = {}
+
+    for code, val in updates.items():
+        c6 = str(code).strip().split(".")[0]
+        if isinstance(val, dict):
+            th = str(val.get("theme", "")).strip()
+            nm = str(val.get("name", "")).strip()
+            src = str(val.get("source", source)).strip()
+        else:
+            th = str(val).strip()
+            nm = existing.get(c6, {}).get("name", "")
+            src = source
+        if th in STANDARD_THEMES and len(c6) == 6:
+            existing[c6] = {"theme": th, "name": nm, "source": src}
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as f:
+        json.dump(existing, f, ensure_ascii=False, indent=2)
+    return existing
+
+
 def _get_candidate_themes_with_hits(
     zt_reason: str,
     concepts: list[str],
     industry: str = "",
     themes: list[str] | None = None,
 ) -> dict[str, int]:
-    """提取单只股票具备的候选主线及其命中的关键词个数（反映个股本色贴合度）."""
+    """提取单只股票具备的候选主线及其加权本色贴合分（zt_reason / 所属主题按 3 倍权重，泛概念按 1 倍权重）."""
     reason_text = str(zt_reason or "")
-    full_text = " ".join([reason_text, industry] + list(themes or []) + list(concepts[:12]))
+    themes_text = " ".join(list(themes or []))
+    concepts_text = " ".join([industry] + list(concepts[:12]))
 
     hit_counts: dict[str, int] = {}
     for theme_name, kws in THEME_MERGE_RULES:
-        cnt = sum(1 for k in kws if k in full_text)
-        if cnt > 0:
-            hit_counts[theme_name] = cnt
+        r_hits = sum(1 for k in kws if k in reason_text)
+        t_hits = sum(1 for k in kws if k in themes_text)
+        c_hits = sum(1 for k in kws if k in concepts_text)
+        weighted = r_hits * 3 + t_hits * 3 + c_hits
+        if weighted > 0:
+            hit_counts[theme_name] = weighted
 
     non_trad = {t: c for t, c in hit_counts.items() if t not in TRADITIONAL_THEMES}
     if non_trad:
@@ -134,14 +192,17 @@ def _assign_themes_3tier(
     overrides: dict[str, str],
     corr_lookup: dict[tuple[str, str], float] | None = None,
     theme_universe_size: dict[str, int] | None = None,
+    guru_tags: dict[str, str] | None = None,
 ) -> list[str]:
-    """3 层精准主线归类引擎：
+    """4 层精准主线归类引擎：
     第 1 层（最高）：人工下拉纠偏（custom_theme_overrides.json）；
-    第 2 层（官方铁证）：通达信官方 `最新涨停` 原因明确命中的核心主线；
-    第 3 层（80% 自动层）：无官方原因时，按「当日涨停浓度（防大板块虹吸） + 近15日走势相关性 + 游资热门度」打分。
+    第 2 层（大神复盘第一顺位）：每日大神复盘沉淀的个股板块归类（guru_theme_tags.json）；
+    第 3 层（官方铁证）：通达信官方 `最新涨停` 原因明确命中的核心主线（按第一主因顺序）；
+    第 4 层（自动兜底）：按「所属主题3倍加权 + 涨停浓度 + 近15日走势相关性 + 游资热门度」打分。
     """
     corr_map = corr_lookup or {}
     univ_size = theme_universe_size or {}
+    guru_map = guru_tags if guru_tags is not None else load_guru_theme_tags()
     rules_dict = dict(THEME_MERGE_RULES)
 
     # 先统计当天各候选主线的涨停家数，用于计算「涨停浓度 = 当日涨停数 / 板块样本基数」
@@ -158,6 +219,10 @@ def _assign_themes_3tier(
         if c6 and c6 in overrides:
             assigned.append(overrides[c6])
             continue
+        # 第 2 层：大神复盘第一顺位归类
+        if c6 and c6 in guru_map:
+            assigned.append(guru_map[c6])
+            continue
 
         cands = it["candidates"]
         if not cands:
@@ -165,14 +230,20 @@ def _assign_themes_3tier(
             continue
 
         reason_text = str(it.get("zt_reason", "") or "")
-        # 第 2 层：官方涨停原因明确命中（且优先非传统热门主线）
+        # 第 2 层：官方涨停原因明确命中（优先非传统主线，按“最早出现位置 -> 原因命中词数 -> 游资热门度”排序）
         if reason_text:
             reason_hits = [
                 th for th in cands if th in rules_dict and any(k in reason_text for k in rules_dict[th])
             ]
             non_trad_hits = [th for th in reason_hits if th not in TRADITIONAL_THEMES]
             if non_trad_hits:
-                non_trad_hits.sort(key=lambda x: THEME_HOT_PRIORITY.get(x, 0), reverse=True)
+                def _reason_rank(th: str) -> tuple[int, int, int]:
+                    matched_pos = [reason_text.find(k) for k in rules_dict[th] if k in reason_text]
+                    first_pos = min(matched_pos) if matched_pos else 9999
+                    # 位置越靠前（-first_pos 越大）、命中词数越多、游资优先级越高 -> 越优先
+                    return (-first_pos, len(matched_pos), THEME_HOT_PRIORITY.get(th, 0))
+
+                non_trad_hits.sort(key=_reason_rank, reverse=True)
                 assigned.append(non_trad_hits[0])
                 continue
             if reason_hits:
@@ -186,7 +257,7 @@ def _assign_themes_3tier(
             corr = float(corr_map.get((c6, th), 0.0))
             base_sz = max(int(univ_size.get(th, 60)), 25)
             density = day_counts.get(th, 0) / base_sz
-            hit_bonus = min(int(cand_hits.get(th, 1)), 4) * 0.075
+            hit_bonus = min(int(cand_hits.get(th, 1)), 9) * 0.045
             hot_bonus = THEME_HOT_PRIORITY.get(th, 0) * 0.008
             return corr * 1.0 + hit_bonus + density * 0.8 + hot_bonus
 

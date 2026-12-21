@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 import sys
 
@@ -21,26 +22,23 @@ from plotly.subplots import make_subplots
 import streamlit as st
 
 from ai.guru_analyzer import (
-    extract_entities_from_review,
+    analyze_review_with_ai,
+    delete_guru_review,
     fetch_public_article,
+    get_llm_status,
     is_llm_configured,
     load_guru_reviews,
+    parse_guru_review,
     save_guru_review,
-    summarize_with_llm,
 )
 from custom_strategies.my_market_view import get_available_screeners
 from custom_strategies.protocol import DailyWatchPlan, SectorWatchItem, StockWatchItem
 from monitor.data_service import MonitorDataService
 from monitor.live_radar import LiveMonitorRadar
 from monitor.market_scanner import ALL_LAKE_CONFIG, AllMarketThemeScanner
-from monitor.news_service import (
-    fetch_sina_live_news,
-    load_manual_catalyst,
-    match_news_by_keywords,
-    save_manual_catalyst,
-)
 from monitor.plan_store import load_watch_plan, save_watch_plan
 from monitor.sector_catalog import DEFAULT_CATALOG
+from monitor.tactical_radar import TacticalClosedLoopRadar, grade_signal_journal
 from monitor.zt_summary import (
     STANDARD_THEMES,
     build_daily_zt_summary,
@@ -57,18 +55,95 @@ st.set_page_config(
 )
 
 
+def _build_ths_ocr_png(items: list[tuple[str, str]], title: str = "自选股清单") -> bytes:
+    """生成专为同花顺「识图导入自选」优化的高对比度纯白底黑字 PNG（仅代码 + 名称两列）."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    clean_items: list[tuple[str, str]] = []
+    seen = set()
+    for code, name in items:
+        c6 = str(code).strip().split(".")[0]
+        nm = str(name).strip().replace(" ", "")
+        if len(c6) == 6 and c6.isdigit() and c6 not in seen:
+            seen.add(c6)
+            clean_items.append((c6, nm))
+
+    font_path = r"C:\Windows\Fonts\msyh.ttc"
+    bold_path = r"C:\Windows\Fonts\msyhbd.ttc"
+    if not Path(font_path).exists():
+        font_path = r"C:\Windows\Fonts\simhei.ttf"
+        bold_path = font_path
+
+    font_title = ImageFont.truetype(bold_path, 28)
+    font_hdr = ImageFont.truetype(bold_path, 24)
+    font_row = ImageFont.truetype(font_path, 28)
+
+    width = 560
+    pad_x = 40
+    top_h = 110
+    row_h = 52
+    height = max(240, top_h + len(clean_items) * row_h + 36)
+
+    img = Image.new("RGB", (width, height), color=(255, 255, 255))
+    draw = ImageDraw.Draw(img)
+
+    # 顶部标题与表头（干净利落，不影响 OCR 识别）
+    draw.text((pad_x, 22), f"{title}（共{len(clean_items)}只）", fill=(20, 20, 20), font=font_title)
+    draw.line([(pad_x, 66), (width - pad_x, 66)], fill=(200, 200, 200), width=2)
+    draw.text((pad_x, 74), "股票代码", fill=(90, 90, 90), font=font_hdr)
+    draw.text((pad_x + 210, 74), "股票名称", fill=(90, 90, 90), font=font_hdr)
+    draw.line([(pad_x, 108), (width - pad_x, 108)], fill=(180, 180, 180), width=2)
+
+    y = top_h + 8
+    for idx, (c6, nm) in enumerate(clean_items):
+        if idx % 2 == 1:
+            draw.rectangle([(pad_x - 8, y - 6), (width - pad_x + 8, y + row_h - 10)], fill=(248, 250, 252))
+        draw.text((pad_x, y), c6, fill=(0, 0, 0), font=font_row)
+        draw.text((pad_x + 210, y), nm, fill=(0, 0, 0), font=font_row)
+        draw.line([(pad_x, y + row_h - 10), (width - pad_x, y + row_h - 10)], fill=(235, 235, 235), width=1)
+        y += row_h
+
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _build_ths_txt(codes: list[str]) -> bytes:
+    """生成同花顺 PC/手机端通用的纯 6 位代码 .txt（每行一个代码，CRLF 换行）."""
+    clean = [str(c).strip().split(".")[0] for c in codes if str(c).strip()]
+    uniq = list(dict.fromkeys(c for c in clean if len(c) == 6 and c.isdigit()))
+    return ("\r\n".join(uniq) + ("\r\n" if uniq else "")).encode("utf-8")
+
+
+def _build_ebk_txt(codes: list[str]) -> bytes:
+    """生成同花顺/通达信通用的 .ebk 板块导入文件（沪市 1+6位，深市 0+6位，北交所 2+6位）."""
+    clean = [str(c).strip().split(".")[0] for c in codes if str(c).strip()]
+    uniq = list(dict.fromkeys(c for c in clean if len(c) == 6 and c.isdigit()))
+    lines = []
+    for c in uniq:
+        if c.startswith(("6", "5", "9")):
+            lines.append(f"1{c}")
+        elif c.startswith(("4", "8")):
+            lines.append(f"2{c}")
+        else:
+            lines.append(f"0{c}")
+    return ("\r\n".join(lines) + ("\r\n" if lines else "")).encode("utf-8")
+
+
 @st.cache_resource
 def get_services():
     svc = MonitorDataService()
     radar = LiveMonitorRadar(svc)
     scanner = AllMarketThemeScanner(ALL_LAKE_CONFIG)
-    return svc, radar, scanner
+    tactical = TacticalClosedLoopRadar(svc)
+    return svc, radar, scanner, tactical
 
 
-svc, radar, scanner = get_services()
+svc, radar, scanner, tactical = get_services()
 screeners = get_available_screeners()
-manual_cat = load_manual_catalyst()
-manual_kws: list[str] = manual_cat.get("focus_keywords", [])
+guru_reviews = load_guru_reviews()
+# 自动将最新一篇高手复盘识别出的主线作为全局高亮关注词
+manual_kws: list[str] = guru_reviews[0].get("themes", [])[:5] if guru_reviews else []
 saved_plan = load_watch_plan()
 
 # ==================== 左侧边栏：全局状态与控制台 ====================
@@ -101,20 +176,21 @@ with st.sidebar:
         st.warning("暂无观察计划，请在「🔥 全市场选股雷达」一键生成并保存。")
 
     st.divider()
-    st.subheader("3. 当前手动催化关键词")
-    if manual_kws:
-        st.success(" / ".join(manual_kws))
+    st.subheader("3. 最新高手复盘主线")
+    if guru_reviews:
+        latest_g = guru_reviews[0]
+        st.success(f"🧠 **{latest_g.get('title', '高手复盘')}** ({latest_g.get('review_date', '')})\n\n" + " / ".join(manual_kws))
     else:
-        st.caption("尚未输入晚间催化关键词，可在「📰 消息面与催化」页添加。")
+        st.caption("暂无高手复盘归档，可在「🧠 每日高手复盘拆解」页录入解析。")
 
 
 # ==================== 主区：5 个实战页签 ====================
-tab_live, tab_zt, tab_scan, tab_news, tab_chart = st.tabs(
+tab_live, tab_zt, tab_scan, tab_guru, tab_chart = st.tabs(
     [
         "🚨 实时盯盘中心（竞价/盘中）",
         "📋 涨停原因与梯队复盘",
         "🔥 全市场题材 & 强股/断板选股",
-        "📰 消息面与晚间催化（A+B）",
+        "🧠 每日高手复盘拆解",
         "📈 K 线与计划线看盘",
     ]
 )
@@ -130,7 +206,7 @@ with tab_live:
         do_refresh = st.button("⚡ 立即刷新实时行情", type="primary", width="stretch")
 
     if manual_kws:
-        st.info(f"⭐ **当前置顶催化关键词**：`{' 、 '.join(manual_kws)}`（命中标的与板块将自动高亮加权）")
+        st.info(f"🧠 **最新高手复盘重点主线**：`{' 、 '.join(manual_kws)}`（命中标的与板块已自动加星标加权）")
 
     if do_refresh or "live_data" not in st.session_state:
         with st.spinner("正在批量拉取通达信实时快照（1 次请求，省积分）..."):
@@ -159,44 +235,406 @@ with tab_live:
                 )
 
         st.divider()
-        st.markdown("### 🏆 观察池实时关注度排行（按综合关注度降序）")
-        watch_df = live["watch_df"]
-        if watch_df.empty:
-            st.info("暂无盯盘标的。请切到「🔥 全市场题材 & 强股/断板选股」挑好标的并保存为明日计划。")
-        else:
-            st.dataframe(
-                watch_df,
-                width="stretch",
-                hide_index=True,
-                column_config={
-                    "关注度": st.column_config.ProgressColumn(
-                        "关注度", min_value=0, max_value=100, format="%.1f"
-                    ),
-                    "现价": st.column_config.NumberColumn(format="%.2f"),
-                    "涨跌幅(%)": st.column_config.NumberColumn(format="%+.2f%%"),
-                    "竞价/开盘(%)": st.column_config.NumberColumn(format="%+.2f%%"),
-                    "主动买盘(%)": st.column_config.NumberColumn(format="%.1f%%"),
-                },
-            )
+        sub_line1, sub_line2 = st.tabs(
+            [
+                "⚡ 战线1：大神盘前锚定 & 竞价雷达（09:25~11:00 盘中用）",
+                "🏆 战线2：盘后自选观察池 · 模型A/B（盘后选明天低吸）",
+            ]
+        )
 
-        st.divider()
-        st.markdown("### 🔥 当日板块实时热度排行（基础行业 ETF + 你的主线题材指数）")
-        sec_df = live["sector_df"]
-        if not sec_df.empty:
-            st.dataframe(
-                sec_df,
-                width="stretch",
-                hide_index=True,
-                column_config={
-                    "热度分": st.column_config.ProgressColumn(
-                        "热度分", min_value=0, max_value=100, format="%.1f"
-                    ),
-                    "涨跌幅(%)": st.column_config.NumberColumn(format="%+.2f%%"),
-                    "竞价/开盘(%)": st.column_config.NumberColumn(format="%+.2f%%"),
-                    "涨速(%)": st.column_config.NumberColumn(format="%+.2f%%"),
-                    "主动买盘(%)": st.column_config.NumberColumn(format="%.1f%%"),
-                },
-            )
+        # ==================== 战线 1：大神盘前锚定 + 竞价/早盘战术雷达 ====================
+        with sub_line1:
+            t_c1, t_c2 = st.columns([3, 1])
+            t_c1.markdown("### 🎯 战线 1 高质量实时盯盘池（点选任意标的直接展开历史 K 线）")
+            run_tactical = t_c2.button("🎯 刷新战线 1 全套雷达", type="primary", width="stretch")
+
+            if run_tactical or "tactical_res" not in st.session_state:
+                with st.spinner("正在锁定核心主线并扫描战线 1 高质量标的 / 向量锚定 / 排雷 / 看 A 做 B..."):
+                    ctx = tactical.build_context_from_lake(top_themes=4)
+                    st.session_state["tactical_res"] = tactical.run_live_scan(ctx, auto_log=True)
+                    st.session_state["premarket_vec_res"] = tactical.evaluate_premarket_vector_anchors()
+
+            t_res = st.session_state.get("tactical_res") or {}
+            if "error" in t_res:
+                st.warning(t_res["error"])
+            elif t_res:
+                if t_res.get("is_afternoon"):
+                    st.warning("🛡️ 当前已进入下午时段（13:00+）：按缩量市纪律，系统已切为防守观望提示，尽量不打下午板！")
+
+                b1_df = t_res.get("battle1_picks_df", pd.DataFrame())
+                if b1_df.empty:
+                    st.info("当前暂无满足战线 1 高质量盯盘条件的标的。")
+                else:
+                    st.caption("已自动剔除策略 3 骗炮雷股，汇集「盘前锚定 + 预期差抢筹 + 核心主线前排」；点击表格任意一行即刻看历史 K 线")
+                    b1_secs = sorted(b1_df["所属主线"].dropna().astype(str).unique().tolist())
+                    b1_picked_secs = st.multiselect(
+                        "按主线筛选战线 1 高质量盯盘池（留空显示全部）",
+                        options=b1_secs,
+                        default=[],
+                        key="b1_picks_sector_filter",
+                    )
+                    b1_show = (
+                        b1_df[b1_df["所属主线"].astype(str).isin(b1_picked_secs)].reset_index(drop=True)
+                        if b1_picked_secs
+                        else b1_df
+                    )
+                    b1_codes = b1_show["代码"].astype(str).tolist() if "代码" in b1_show.columns else []
+                    b1_pairs = (
+                        list(zip(b1_show["代码"].astype(str).tolist(), b1_show["名称"].astype(str).tolist()))
+                        if ("代码" in b1_show.columns and "名称" in b1_show.columns)
+                        else []
+                    )
+                    b1_exp1, b1_exp2, _ = st.columns([1.6, 1.3, 3])
+                    today_tag = datetime.now().strftime("%Y%m%d")
+                    b1_exp1.download_button(
+                        label=f"🖼️ 导出同花顺识图 PNG ({len(b1_pairs)}只)",
+                        data=_build_ths_ocr_png(b1_pairs, title=f"战线1盯盘池 {today_tag}"),
+                        file_name=f"ths_battle1_{today_tag}.png",
+                        mime="image/png",
+                        type="primary",
+                        width="stretch",
+                        key="dl_b1_ths_png",
+                    )
+                    b1_exp2.download_button(
+                        label=f"📥 导出代码 .txt ({len(b1_codes)}只)",
+                        data=_build_ths_txt(b1_codes),
+                        file_name=f"ths_battle1_{today_tag}.txt",
+                        mime="text/plain",
+                        width="stretch",
+                        key="dl_b1_ths_txt",
+                    )
+                    b1_sel = st.dataframe(
+                        b1_show,
+                        width="stretch",
+                        hide_index=True,
+                        on_select="rerun",
+                        selection_mode="single-row",
+                        key="b1_picks_table_select",
+                        column_config={
+                            "质量分": st.column_config.ProgressColumn("质量分", min_value=0, max_value=100, format="%.1f"),
+                            "现价": st.column_config.NumberColumn(format="%.2f"),
+                            "开盘(%)": st.column_config.NumberColumn(format="%+.2f%%"),
+                            "涨跌幅(%)": st.column_config.NumberColumn(format="%+.2f%%"),
+                            "主动买(%)": st.column_config.NumberColumn(format="%.1f%%"),
+                        },
+                    )
+                    b1_sel_rows = b1_sel.selection.rows if (b1_sel and hasattr(b1_sel, "selection")) else []
+                    if b1_sel_rows:
+                        brow = b1_show.iloc[b1_sel_rows[0]]
+                        bcode = str(brow.get("代码", "")).strip()
+                        bname = str(brow.get("名称", bcode)).strip()
+                        with st.container(border=True):
+                            st.markdown(f"#### 📈 {bcode} {bname}（{brow.get('所属主线', '')}）· 近 90 日历史 K 线与涨停标记")
+                            df_lake_b1 = tactical.scanner.load_all_recent_bars(lookback_calendar_days=90)
+                            df_kb1 = df_lake_b1[df_lake_b1["code6"] == bcode].sort_values("trade_date").copy() if not df_lake_b1.empty else pd.DataFrame()
+                            if df_kb1.empty:
+                                st.warning(f"暂无 {bcode} 本地日线数据。")
+                            else:
+                                df_kb1["ma5"] = df_kb1["close"].rolling(5).mean()
+                                df_kb1["ma10"] = df_kb1["close"].rolling(10).mean()
+                                df_kb1["ma20"] = df_kb1["close"].rolling(20).mean()
+                                fig_b1 = make_subplots(
+                                    rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.04, row_heights=[0.74, 0.26]
+                                )
+                                fig_b1.add_trace(
+                                    go.Candlestick(
+                                        x=df_kb1["trade_date"],
+                                        open=df_kb1["open"],
+                                        high=df_kb1["high"],
+                                        low=df_kb1["low"],
+                                        close=df_kb1["close"],
+                                        name="K线",
+                                        increasing_line_color="#ef4444",
+                                        decreasing_line_color="#22c55e",
+                                    ),
+                                    row=1, col=1,
+                                )
+                                for mc, mcolor in [("ma5", "#f59e0b"), ("ma10", "#3b82f6"), ("ma20", "#a855f7")]:
+                                    fig_b1.add_trace(
+                                        go.Scatter(
+                                            x=df_kb1["trade_date"], y=df_kb1[mc], mode="lines",
+                                            name=mc.upper(), line=dict(width=1.4, color=mcolor),
+                                        ),
+                                        row=1, col=1,
+                                    )
+                                # 标出历史涨停日（红色倒三角）
+                                zt_pts = df_kb1[df_kb1["is_zt"]] if "is_zt" in df_kb1.columns else pd.DataFrame()
+                                if not zt_pts.empty:
+                                    fig_b1.add_trace(
+                                        go.Scatter(
+                                            x=zt_pts["trade_date"],
+                                            y=zt_pts["high"] * 1.02,
+                                            mode="markers",
+                                            name="涨停日",
+                                            marker=dict(symbol="triangle-down", size=9, color="#dc2626"),
+                                        ),
+                                        row=1, col=1,
+                                    )
+                                v_cols_b1 = ["#ef4444" if c >= o else "#22c55e" for c, o in zip(df_kb1["close"], df_kb1["open"])]
+                                vol_f_b1 = "volume" if "volume" in df_kb1.columns else "amount"
+                                fig_b1.add_trace(
+                                    go.Bar(x=df_kb1["trade_date"], y=df_kb1[vol_f_b1], name="量能", marker_color=v_cols_b1),
+                                    row=2, col=1,
+                                )
+                                fig_b1.update_layout(
+                                    height=440,
+                                    xaxis_rangeslider_visible=False,
+                                    margin=dict(l=16, r=16, t=24, b=16),
+                                    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+                                )
+                                st.plotly_chart(fig_b1, width="stretch")
+                                st.info(f"**信号标签**：{brow.get('信号标签', '')} ｜ **实时操作提示**：{brow.get('实时操作提示', '')}")
+
+            st.divider()
+            st.markdown("### 🧭 盘前策略向量距离锚定雷达（告别 0/1 制，实时测算距锚定点贴合度）")
+            vec_res = st.session_state.get("premarket_vec_res") or {}
+            if "error" in vec_res:
+                st.info(vec_res["error"])
+            elif vec_res:
+                st.caption(f"当前锚定基准：**{vec_res.get('strategy_title', '')}**（{vec_res.get('strategy_date', '')}）")
+                if not vec_res["sector_df"].empty:
+                    st.dataframe(
+                        vec_res["sector_df"],
+                        width="stretch",
+                        hide_index=True,
+                        column_config={
+                            "预期贴合度(%)": st.column_config.ProgressColumn(
+                                "预期贴合度(%)", min_value=0, max_value=100, format="%.1f%%"
+                            ),
+                            "向量距离D": st.column_config.NumberColumn(format="%.3f"),
+                        },
+                    )
+                with st.expander("🔎 展开盘前策略「个股级」向量距离与预期贴合度明细"):
+                    if not vec_res["stock_df"].empty:
+                        st.dataframe(
+                            vec_res["stock_df"],
+                            width="stretch",
+                            hide_index=True,
+                            column_config={
+                                "预期贴合度(%)": st.column_config.ProgressColumn(
+                                    "预期贴合度(%)", min_value=0, max_value=100, format="%.1f%%"
+                                ),
+                                "向量距离D": st.column_config.NumberColumn(format="%.3f"),
+                                "开盘(%)": st.column_config.NumberColumn(format="%+.2f%%"),
+                                "现涨(%)": st.column_config.NumberColumn(format="%+.2f%%"),
+                                "主动买(%)": st.column_config.NumberColumn(format="%.1f%%"),
+                            },
+                        )
+
+            if t_res and "error" not in t_res:
+                st.divider()
+                st.markdown("#### 1️⃣ 当前核心主线（历史 3 因子 + 盘前策略新主线并入）")
+                st.dataframe(t_res["core_themes_df"], width="stretch", hide_index=True)
+
+                tc_left, tc_right = st.columns(2)
+                with tc_left:
+                    st.markdown("#### 2️⃣ 🚀 策略2 · 预期差抢筹机会（开盘 -1%~+5.5%）")
+                    opp_df = t_res["opportunity_df"]
+                    if opp_df.empty:
+                        st.info("当前暂无同时满足开盘甜区与主动抢筹条件的标的。")
+                    else:
+                        st.dataframe(opp_df, width="stretch", hide_index=True)
+                with tc_right:
+                    st.markdown("#### 3️⃣ ☠️ 策略3 · 量+板块三维联合排雷")
+                    trap_df = t_res["trap_df"]
+                    if trap_df.empty:
+                        st.success("核心主线池内暂无触发骗炮/过热红灯的标的。")
+                    else:
+                        st.dataframe(trap_df, width="stretch", hide_index=True)
+
+                st.markdown("#### 4️⃣ 🔗 策略4 · 看 A 做 B 同板块/近概念联动盯盘组")
+                link_df = t_res["link_df"]
+                if not link_df.empty:
+                    st.dataframe(link_df, width="stretch", hide_index=True)
+
+                with st.expander("📊 闭环信号台账与盘后胜率批改（data/signal_journal.json）"):
+                    if st.button("📝 用最新收盘价批改历史信号作业"):
+                        st.session_state["journal_grade"] = grade_signal_journal()
+                    jg = st.session_state.get("journal_grade") or grade_signal_journal()
+                    if jg["summary"]:
+                        st.markdown("**历史触发信号真实胜率统计：**")
+                        st.dataframe(
+                            pd.DataFrame.from_dict(jg["summary"], orient="index").reset_index().rename(columns={"index": "信号类型"}),
+                            width="stretch",
+                            hide_index=True,
+                        )
+                    if jg["records"]:
+                        st.dataframe(pd.DataFrame(jg["records"][:30]), width="stretch", hide_index=True)
+                    else:
+                        st.caption("明日 9:25~11:00 刷新战术雷达触发信号后，会自动记录到此台账供盘后批改校准。")
+
+        # ==================== 战线 2：全市场盘后选股观察池（模型A+B） ====================
+        with sub_line2:
+            st.markdown("### 🏆 每日观察池（全市场模型 A/B 自动选股 · 带选股原因与买卖计划）")
+            w_c1, w_c2 = st.columns([3, 1.3])
+            w_c1.caption("每日盘后一键扫全市场 5300+ 非 ST 股，选出「N字缩量回踩 / 断板缩量企稳」强股；点击任意一行直看 K 线与计划线")
+            run_swing_btn = w_c2.button("🔍 运行盘后选股并同步观察池", type="primary", width="stretch")
+
+            if run_swing_btn:
+                with st.spinner("正在全市场扫描「N字缩量回踩(模型A) + 断板缩量企稳(模型B)」并同步至观察池..."):
+                    sw_res = tactical.scan_tomorrow_swing_picks(top_n=25, auto_sync_watch_plan=True)
+                    if "error" in sw_res:
+                        st.warning(sw_res["error"])
+                    else:
+                        st.success(f"已选出 {len(sw_res['picks_df'])} 只明日观察标的，并自动加载 {sw_res['synced_count']} 只到每日观察池！")
+                        st.session_state["live_data"] = radar.refresh(
+                            load_watch_plan(), screener, DEFAULT_CATALOG, manual_keywords=manual_kws
+                        )
+                        st.session_state["live_time"] = datetime.now().strftime("%H:%M:%S")
+                        st.rerun()
+
+            watch_df = live["watch_df"]
+            if watch_df.empty:
+                st.info("暂无观察标的。请点击右上角「🔍 运行盘后选股并同步观察池」自动生成明日观察标的。")
+            else:
+                # 从 watch_plan.json 补齐「选股原因」与「风控/卖出条件」列，直接展示在表格中
+                cur_plan_obj = load_watch_plan()
+                plan_map = {
+                    str(x.symbol).strip(): x for x in (cur_plan_obj.stocks if cur_plan_obj else [])
+                }
+                display_watch = watch_df.copy()
+                if "代码" in display_watch.columns:
+                    display_watch["选股原因"] = display_watch["代码"].astype(str).map(
+                        lambda c: (plan_map[c].reason.replace("[自动选股] ", "") if c in plan_map else "手动自选")
+                    )
+                    display_watch["风控/卖出"] = display_watch["代码"].astype(str).map(
+                        lambda c: (plan_map[c].sell_plan if c in plan_map else "-")
+                    )
+
+                sec_col = "所属板块" if "所属板块" in display_watch.columns else ("板块" if "板块" in display_watch.columns else None)
+                filtered_watch = display_watch
+                if sec_col:
+                    all_secs = sorted(filtered_watch[sec_col].dropna().astype(str).unique().tolist())
+                    picked_secs = st.multiselect(
+                        "按板块筛选观察池（留空默认显示全部）",
+                        options=all_secs,
+                        default=[],
+                        key="watch_pool_sector_filter",
+                    )
+                    if picked_secs:
+                        filtered_watch = filtered_watch[filtered_watch[sec_col].astype(str).isin(picked_secs)].reset_index(drop=True)
+
+                w_codes = filtered_watch["代码"].astype(str).tolist() if "代码" in filtered_watch.columns else []
+                w_pairs = (
+                    list(zip(filtered_watch["代码"].astype(str).tolist(), filtered_watch["名称"].astype(str).tolist()))
+                    if ("代码" in filtered_watch.columns and "名称" in filtered_watch.columns)
+                    else []
+                )
+                w_exp1, w_exp2, _ = st.columns([1.6, 1.3, 3])
+                today_tag_w = datetime.now().strftime("%Y%m%d")
+                w_exp1.download_button(
+                    label=f"🖼️ 导出同花顺识图 PNG ({len(w_pairs)}只)",
+                    data=_build_ths_ocr_png(w_pairs, title=f"每日观察池 {today_tag_w}"),
+                    file_name=f"ths_watchpool_{today_tag_w}.png",
+                    mime="image/png",
+                    type="primary",
+                    width="stretch",
+                    key="dl_watch_ths_png",
+                )
+                w_exp2.download_button(
+                    label=f"📥 导出代码 .txt ({len(w_codes)}只)",
+                    data=_build_ths_txt(w_codes),
+                    file_name=f"ths_watchpool_{today_tag_w}.txt",
+                    mime="text/plain",
+                    width="stretch",
+                    key="dl_watch_ths_txt",
+                )
+
+                watch_sel = st.dataframe(
+                    filtered_watch,
+                    width="stretch",
+                    hide_index=True,
+                    on_select="rerun",
+                    selection_mode="single-row",
+                    key="watch_pool_table_select",
+                    column_config={
+                        "关注度": st.column_config.ProgressColumn(
+                            "关注度", min_value=0, max_value=100, format="%.1f"
+                        ),
+                        "现价": st.column_config.NumberColumn(format="%.2f"),
+                        "涨跌幅(%)": st.column_config.NumberColumn(format="%+.2f%%"),
+                        "竞价/开盘(%)": st.column_config.NumberColumn(format="%+.2f%%"),
+                        "主动买盘(%)": st.column_config.NumberColumn(format="%.1f%%"),
+                        "选股原因": st.column_config.TextColumn("选股原因", width="large"),
+                        "风控/卖出": st.column_config.TextColumn("风控/卖出", width="medium"),
+                    },
+                )
+
+                # 点股直接看 K 线与买卖计划线（0 积分从本地数据湖秒开）
+                sel_rows = watch_sel.selection.rows if (watch_sel and hasattr(watch_sel, "selection")) else []
+                if sel_rows:
+                    sel_row = filtered_watch.iloc[sel_rows[0]]
+                    sel_code = str(sel_row.get("代码", "")).strip()
+                    sel_name = str(sel_row.get("名称", sel_code)).strip()
+                    plan_item = plan_map.get(sel_code)
+                    with st.container(border=True):
+                        st.markdown(f"#### 📈 {sel_code} {sel_name} · K 线与自动买卖计划线")
+                        df_all_lake = tactical.scanner.load_all_recent_bars(lookback_calendar_days=90)
+                        df_k = df_all_lake[df_all_lake["code6"] == sel_code].sort_values("trade_date").copy() if not df_all_lake.empty else pd.DataFrame()
+                        if df_k.empty:
+                            df_k = data_service.get_cached_daily(sel_code, lookback_days=90)
+                            if not df_k.empty and "date" in df_k.columns:
+                                df_k = df_k.rename(columns={"date": "trade_date"})
+                        if df_k.empty:
+                            st.warning(f"暂无 {sel_code} 本地日线数据。")
+                        else:
+                            df_k["ma5"] = df_k["close"].rolling(5).mean()
+                            df_k["ma10"] = df_k["close"].rolling(10).mean()
+                            df_k["ma20"] = df_k["close"].rolling(20).mean()
+                            fig_k = make_subplots(
+                                rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.04, row_heights=[0.74, 0.26]
+                            )
+                            fig_k.add_trace(
+                                go.Candlestick(
+                                    x=df_k["trade_date"],
+                                    open=df_k["open"],
+                                    high=df_k["high"],
+                                    low=df_k["low"],
+                                    close=df_k["close"],
+                                    name="K线",
+                                    increasing_line_color="#ef4444",
+                                    decreasing_line_color="#22c55e",
+                                ),
+                                row=1, col=1,
+                            )
+                            for mc, mcolor in [("ma5", "#f59e0b"), ("ma10", "#3b82f6"), ("ma20", "#a855f7")]:
+                                fig_k.add_trace(
+                                    go.Scatter(
+                                        x=df_k["trade_date"], y=df_k[mc], mode="lines",
+                                        name=mc.upper(), line=dict(width=1.4, color=mcolor),
+                                    ),
+                                    row=1, col=1,
+                                )
+                            if plan_item:
+                                fig_k.add_hrect(
+                                    y0=plan_item.buy_low, y1=plan_item.buy_high,
+                                    fillcolor="rgba(34, 197, 94, 0.14)", line_width=0,
+                                    annotation_text=f"计划买区 {plan_item.buy_low:.2f}~{plan_item.buy_high:.2f}",
+                                    annotation_position="top left", row=1, col=1,
+                                )
+                                fig_k.add_hline(
+                                    y=plan_item.stop_loss, line_dash="dash", line_color="#ef4444",
+                                    annotation_text=f"止损位 {plan_item.stop_loss:.2f}", row=1, col=1,
+                                )
+                                fig_k.add_hline(
+                                    y=plan_item.take_profit, line_dash="dash", line_color="#8b5cf6",
+                                    annotation_text=f"止盈位 {plan_item.take_profit:.2f}", row=1, col=1,
+                                )
+                            v_cols = ["#ef4444" if c >= o else "#22c55e" for c, o in zip(df_k["close"], df_k["open"])]
+                            vol_field = "volume" if "volume" in df_k.columns else "amount"
+                            fig_k.add_trace(
+                                go.Bar(x=df_k["trade_date"], y=df_k[vol_field], name="量能", marker_color=v_cols),
+                                row=2, col=1,
+                            )
+                            fig_k.update_layout(
+                                height=460,
+                                xaxis_rangeslider_visible=False,
+                                margin=dict(l=16, r=16, t=24, b=16),
+                                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+                            )
+                            st.plotly_chart(fig_k, width="stretch")
+                            if plan_item:
+                                st.info(f"**选股原因与买点**：{plan_item.reason.replace('[自动选股] ', '')} ｜ **风控止盈**：{plan_item.sell_plan}")
 
 # ------------------------------------------------------------------
 # Tab 2: 每日热门板块墙 + 分板块独立趋势小图 + 单日涨停梯队复盘
@@ -541,101 +979,10 @@ with tab_zt:
                     st.rerun()
 
 # ------------------------------------------------------------------
-# Tab 3: 全市场涨停热点题材 & 强股/断板雷达 + 大牛复盘提炼
+# Tab 3: 全市场涨停热点题材 & 强股/断板雷达
 # ------------------------------------------------------------------
 with tab_scan:
     st.subheader("全 A 股（除 ST）盘后选股：涨停定主线 → 强股回踩/N字/底部 + 断板低吸")
-
-    # ---------- 新增：大牛复盘提炼模块（放在选股模块内，支持网页读取/粘贴 + 可插拔 AI） ----------
-    with st.expander("🧠 大牛复盘提炼（自动读公开网页 / 粘贴淘股吧正文 → 提取主线与标的 / AI 总结）", expanded=False):
-        g_u1, g_u2 = st.columns([3, 1])
-        guru_url = g_u1.text_input(
-            "复盘文章链接（公开网页支持自动抓正文；淘股吧等需登录站点请直接复制正文到下方）",
-            placeholder="https://shuo.tgb.cn/shuo/toViewShuo?shuoID=...",
-            key="guru_url_input",
-        )
-        if g_u2.button("🌐 自动读取网页", width="stretch"):
-            with st.spinner("正在尝试读取网页正文..."):
-                f_res = fetch_public_article(guru_url)
-            if f_res.get("ok"):
-                st.session_state["guru_title_val"] = f_res.get("title", "")
-                st.session_state["guru_body_val"] = f_res.get("text", "")
-                st.success(f"抓取成功：《{f_res.get('title', '')}》（共 {len(f_res.get('text', ''))} 字）")
-            else:
-                st.warning(f_res.get("error", "读取失败"))
-
-        guru_title = st.text_input(
-            "大牛 / 标题备注",
-            value=st.session_state.get("guru_title_val", ""),
-            placeholder="例如：淘股吧XX大佬 12-20 盘后复盘",
-            key="guru_title_input",
-        )
-        guru_body = st.text_area(
-            "复盘正文（可直接粘贴）",
-            value=st.session_state.get("guru_body_val", ""),
-            height=160,
-            placeholder="把大牛复盘正文粘贴到这里...",
-            key="guru_body_input",
-        )
-
-        g_b1, g_b2 = st.columns([1, 1])
-        use_ai = g_b1.checkbox(
-            "同时调用外部 AI API 总结（需先在 .env 配 LLM_API_KEY）",
-            value=is_llm_configured(),
-            disabled=not is_llm_configured(),
-        )
-        if g_b2.button("🔍 提炼主线、标的与核心观点", type="primary", width="stretch"):
-            if not guru_body.strip():
-                st.error("请先读取网页或粘贴大牛复盘正文。")
-            else:
-                extracted = extract_entities_from_review(guru_body)
-                ai_summary = summarize_with_llm(guru_body) if use_ai else ""
-                st.session_state["guru_last_res"] = {
-                    "title": guru_title or "未命名大牛复盘",
-                    "url": guru_url.strip(),
-                    "themes": extracted["themes"],
-                    "theme_details": extracted.get("theme_details", []),
-                    "stocks": extracted["stocks"],
-                    "key_sentences": extracted["key_sentences"],
-                    "ai_summary": ai_summary,
-                }
-
-        g_res = st.session_state.get("guru_last_res")
-        if g_res:
-            st.markdown(f"**🎯 识别到的标准主线**：`{' 、 '.join(g_res['themes']) or '未命中'}`")
-            if g_res["stocks"]:
-                stk_tags = " 、 ".join(f"{s['name']}({s['code']})" for s in g_res["stocks"])
-                st.markdown(f"**📌 大牛点名标的（共 {len(g_res['stocks'])} 只）**：{stk_tags}")
-            if g_res.get("ai_summary"):
-                st.markdown("#### 🤖 AI 结构化总结")
-                st.markdown(g_res["ai_summary"])
-            elif g_res.get("key_sentences"):
-                st.markdown("#### 📝 核心策略观点速览（本地提取）")
-                for sent in g_res["key_sentences"]:
-                    st.markdown(f"- {sent}")
-
-            act_c1, act_c2 = st.columns(2)
-            if act_c1.button("⭐ 将大牛主线与标的加入我的晚间催化", width="stretch"):
-                existing_kws = list(manual_kws)
-                add_kws = g_res["themes"][:4] + [s["name"] for s in g_res["stocks"][:6]]
-                merged_kws = list(dict.fromkeys(existing_kws + add_kws))
-                new_note = (manual_cat.get("notes", "") + f"\n[大牛复盘:{g_res['title']}] 主线:{','.join(g_res['themes'][:4])}").strip()
-                save_manual_catalyst(", ".join(merged_kws), new_note)
-                st.success("已合并进你的晚间催化关键词，全站已自动高亮加权！")
-                st.rerun()
-            if act_c2.button("💾 归档本篇大牛复盘", width="stretch"):
-                save_guru_review(g_res)
-                st.success("已保存到本地 data/guru_reviews.json！")
-
-        hist_reviews = load_guru_reviews()
-        if hist_reviews:
-            st.caption(f"📚 已归档大牛复盘（最近 {len(hist_reviews)} 篇）：")
-            for hr in hist_reviews[:5]:
-                st.markdown(
-                    f"- `{hr.get('saved_at', '')}` **{hr.get('title', '')}** ｜ 主线：`{'、'.join(hr.get('themes', [])[:4])}` ｜ 标的：{len(hr.get('stocks', []))} 只"
-                )
-
-    st.divider()
 
     s_c1, s_c2, s_c3 = st.columns([1, 1, 2])
     recent_zt_days = s_c1.slider("统计近几日涨停定热点题材", 1, 10, 5)
@@ -819,62 +1166,226 @@ with tab_scan:
         st.info("点击上方「🚀 一键扫描全 A 股（除 ST）」即可自动生成明日观察计划。")
 
 # ------------------------------------------------------------------
-# Tab 3: 消息面与晚间催化（A+B 双结合）
+# Tab 4: 每日高手复盘拆解（分为「📝 每日复盘」与「🌅 盘前策略」两大板块）
 # ------------------------------------------------------------------
-with tab_news:
-    st.subheader("消息面与晚间催化（A 自动真实财经快讯 + B 你的手动催化输入）")
+with tab_guru:
+    st.subheader("高手观点与策略拆解（分为「每日复盘」与「盘前策略」两大板块）")
+    llm_st = get_llm_status()
+    if llm_st["enabled"]:
+        st.success(f"🤖 **AI 深度结构化拆解已就绪**：当前模型 `{llm_st['model']}`（{llm_st['provider']}）")
+    else:
+        st.info("💡 尚未在 `.env` 配置 AI Key（当前使用本地确定性拆解；填上 `GEMINI_API_KEY` 或 `LLM_API_KEY` 后立刻升级为 AI 深度结构化拆解）。")
 
-    col_b, col_a = st.columns([1, 2])
-    with col_b:
-        st.markdown("#### ✍️ B. 手动输入你的晚间催化与复盘重点")
-        st.caption("填入你看好的题材/政策/个股关键词（逗号或空格分隔），全站热点榜和次日盯盘关注度会自动高亮加权！")
-        kw_input = st.text_area(
-            "重点催化关键词",
-            value=manual_cat.get("raw_keywords_text", ""),
-            placeholder="例如：量子科技, 信息安全, 机器人, 端侧AI, 汽车零部件, 国光电器",
-            height=90,
-        )
-        notes_input = st.text_area(
-            "你的晚间消息面复盘笔记（仅本地留存）",
-            value=manual_cat.get("notes", ""),
-            placeholder="例如：今晚工信部发了机器人/AI安全相关利好，明天重点看前排高标是否一字顶死，关注后排缩量回踩低吸...",
-            height=180,
-        )
-        if st.button("💾 保存我的催化重点", type="primary", width="stretch"):
-            updated = save_manual_catalyst(kw_input, notes_input)
-            st.session_state.pop("live_data", None)
-            st.success(f"已保存 {len(updated['focus_keywords'])} 个催化关键词！已自动同步到盯盘中心。")
-            st.rerun()
-        if manual_cat.get("updated_at"):
-            st.caption(f"上次保存：`{manual_cat['updated_at']}`")
+    sub_review, sub_premarket = st.tabs(["📝 每日复盘（盘后大局观与战法总结）", "🌅 盘前策略（早盘分板块硬锚定与仓位纪律）"])
 
-    with col_a:
-        c_n1, c_n2 = st.columns([2, 1])
-        with c_n1:
-            st.markdown("#### 📡 A. 真实 7×24 财经电报快讯（新浪财经公开源，零编造）")
-        with c_n2:
-            refresh_news = st.button("🔄 刷新最新快讯", width="stretch")
+    # -------------------- 子板块 1：📝 每日复盘 --------------------
+    with sub_review:
+        with st.expander("➕ 录入新的「每日复盘」（自动去水，拆解大盘大局观、战法与分板块锚定）", expanded=not bool(guru_reviews)):
+            g_r1, g_r2, g_r3 = st.columns([1, 1.5, 2.5])
+            rev_date = g_r1.text_input(
+                "复盘日期",
+                value=datetime.now().strftime("%Y-%m-%d"),
+                key="guru_rev_date",
+            ).strip()
+            rev_title = g_r2.text_input(
+                "高手名称 / 标题",
+                value=st.session_state.get("guru_title_val", ""),
+                placeholder="例如：空空龙 盘后复盘",
+                key="guru_rev_title",
+            ).strip()
+            rev_url = g_r3.text_input(
+                "原文链接（公开网页支持自动抓正文）",
+                placeholder="https://...",
+                key="guru_rev_url",
+            ).strip()
 
-        if refresh_news or "sina_news" not in st.session_state:
-            with st.spinner("正在拉取最新真实财经快讯..."):
-                st.session_state["sina_news"] = fetch_sina_live_news(limit=50)
+            u_c1, _ = st.columns([1, 3])
+            if u_c1.button("🌐 自动读取网页正文", width="stretch", key="btn_fetch_rev"):
+                with st.spinner("正在尝试读取网页正文..."):
+                    f_res = fetch_public_article(rev_url)
+                if f_res.get("ok"):
+                    st.session_state["guru_title_val"] = f_res.get("title", "")
+                    st.session_state["guru_body_val"] = f_res.get("text", "")
+                    st.success(f"抓取成功：《{f_res.get('title', '')}》")
+                else:
+                    st.warning(f_res.get("error", "读取失败"))
 
-        only_matched = st.checkbox(
-            "只看命中我手动催化关键词的快讯",
-            value=False,
-            disabled=not bool(manual_kws),
-        )
-        news_items = st.session_state.get("sina_news", [])
-        if only_matched and manual_kws:
-            news_items = match_news_by_keywords(news_items, manual_kws)
+            rev_body = st.text_area(
+                "盘后复盘正文（自动过滤拉票/点赞/直播广告）",
+                value=st.session_state.get("guru_body_val", ""),
+                height=160,
+                key="guru_rev_body",
+            )
 
-        if not news_items:
-            st.info("暂无匹配快讯（可取消勾选过滤查看全部最新 50 条真实电报）。")
+            b_c1, b_c2 = st.columns([1.2, 1.8])
+            use_llm = b_c1.checkbox(
+                "同时调用外部 AI API 总结（需先在 .env 配 LLM_API_KEY）",
+                value=is_llm_configured(),
+                disabled=not is_llm_configured(),
+                key="chk_llm_rev",
+            )
+            if b_c2.button("🔍 一键拆解并保存「每日复盘」", type="primary", width="stretch"):
+                if not rev_body.strip():
+                    st.error("请先读取网页或粘贴盘后复盘正文。")
+                else:
+                    with st.spinner("正在去水并结构化拆解（已启用 AI 深度解析）..." if use_llm else "正在本地去水拆解..."):
+                        parsed = (
+                            analyze_review_with_ai(rev_body, category="每日复盘")
+                            if use_llm
+                            else {**parse_guru_review(rev_body), "ai_summary": ""}
+                        )
+                        record = {
+                            "category": "每日复盘",
+                            "review_date": rev_date or datetime.now().strftime("%Y-%m-%d"),
+                            "title": rev_title or "高手盘后复盘",
+                            "url": rev_url,
+                            "themes": parsed["themes"],
+                            "stocks": parsed["stocks"],
+                            "market_points": parsed["market_points"],
+                            "strategy_points": parsed["strategy_points"],
+                            "sector_breakdown": [
+                                {k: v for k, v in item.items() if k != "stocks_raw"}
+                                for item in parsed["sector_breakdown"]
+                            ],
+                            "ai_summary": parsed.get("ai_summary", ""),
+                        }
+                        save_guru_review(record)
+                        st.session_state.pop("live_data", None)
+                    st.success("✅ 已拆解并归档到「每日复盘」（分板块锚定已同步到右侧「盘前策略」）。")
+                    st.rerun()
+
+        all_recs = load_guru_reviews()
+        daily_recs = [
+            (idx, r) for idx, r in enumerate(all_recs) if r.get("category", "每日复盘") == "每日复盘"
+        ]
+        if not daily_recs:
+            st.info("暂无「每日复盘」归档，点击上方录入即可自动拆解。")
         else:
-            for it in news_items[:30]:
-                hit_badge = f" 🎯 命中: `{it['matched_keywords']}`" if it.get("matched_keywords") else ""
-                st.markdown(f"**`{it['time']}`**{hit_badge}  \n{it['text']}")
+            sel_c1, sel_c2 = st.columns([4, 1])
+            picked_pos = sel_c1.selectbox(
+                "选择查看的「每日复盘」档案",
+                options=list(range(len(daily_recs))),
+                format_func=lambda i: f"{daily_recs[i][1].get('review_date', '')} ｜ {daily_recs[i][1].get('title', '')}（点名 {len(daily_recs[i][1].get('stocks', []))} 只）",
+                key="guru_daily_select",
+            )
+            real_idx, cur_rev = daily_recs[picked_pos]
+            if sel_c2.button("🗑️ 删除该篇复盘", width="stretch", key="del_daily_rev"):
+                delete_guru_review(real_idx)
+                st.rerun()
+
+            st.caption(
+                f"复盘日期：**`{cur_rev.get('review_date', '')}`** ｜ 核心主线：**`{' 、 '.join(cur_rev.get('themes', [])) or '—'}`**"
+            )
+            if cur_rev.get("ai_summary"):
+                st.markdown("#### 🤖 AI 深度复盘总结")
+                st.markdown(cur_rev["ai_summary"])
                 st.divider()
+
+            p_c1, p_c2 = st.columns(2)
+            with p_c1:
+                st.markdown("#### 📊 大盘大局观与量能判断")
+                for pt in (cur_rev.get("market_points") or []):
+                    st.markdown(f"- {pt}")
+            with p_c2:
+                st.markdown("#### 💡 核心战法与复盘要点")
+                for pt in (cur_rev.get("strategy_points") or []):
+                    st.markdown(f"- {pt}")
+
+            all_stks = cur_rev.get("stocks") or []
+            if all_stks:
+                st.divider()
+                st.markdown(f"#### 📌 复盘点名全 A 股标的汇总（共 {len(all_stks)} 只）")
+                st.markdown(" 、 ".join(f"`{s['name']}({s['code']})`" for s in all_stks))
+
+    # -------------------- 子板块 2：🌅 盘前策略 --------------------
+    with sub_premarket:
+        with st.expander("➕ 录入今日「盘前策略 / 早盘早报」（可选，不录则自动承接昨晚复盘的板块锚定）", expanded=False):
+            pm_c1, pm_c2 = st.columns([1, 2])
+            pm_date = pm_c1.text_input(
+                "策略交易日",
+                value=datetime.now().strftime("%Y-%m-%d"),
+                key="pm_date_input",
+            ).strip()
+            pm_title = pm_c2.text_input(
+                "盘前策略标题 / 来源",
+                placeholder="例如：空空龙 12-21 早盘竞价前瞻",
+                key="pm_title_input",
+            ).strip()
+            pm_body = st.text_area(
+                "盘前策略正文（支持直接粘贴早盘消息、竞价预期或板块锚定）",
+                height=140,
+                key="pm_body_input",
+            )
+            if st.button("🔍 一键解析并保存「盘前策略」", type="primary"):
+                if not pm_body.strip():
+                    st.error("请先粘贴盘前策略正文。")
+                else:
+                    with st.spinner("正在用 AI 深度解析盘前板块锚定与重点标的..." if is_llm_configured() else "正在本地提取盘前板块锚定..."):
+                        parsed_pm = (
+                            analyze_review_with_ai(pm_body, category="盘前策略")
+                            if is_llm_configured()
+                            else {**parse_guru_review(pm_body), "ai_summary": ""}
+                        )
+                        save_guru_review(
+                            {
+                                "category": "盘前策略",
+                                "review_date": pm_date or datetime.now().strftime("%Y-%m-%d"),
+                                "title": pm_title or "盘前早盘策略",
+                                "url": "",
+                                "themes": parsed_pm["themes"],
+                                "stocks": parsed_pm["stocks"],
+                                "market_points": parsed_pm["market_points"],
+                                "strategy_points": parsed_pm["strategy_points"],
+                                "sector_breakdown": [
+                                    {k: v for k, v in item.items() if k != "stocks_raw"}
+                                    for item in parsed_pm["sector_breakdown"]
+                                ],
+                                "ai_summary": parsed_pm.get("ai_summary", ""),
+                            }
+                        )
+                        st.session_state.pop("live_data", None)
+                    st.success("✅ 今日盘前策略已保存！")
+                    st.rerun()
+
+        all_recs = load_guru_reviews()
+        # 优先展示专门录入的“盘前策略”，同时允许切换查看昨晚“每日复盘”里拆出来的盘前锚定表
+        pm_recs = [(idx, r) for idx, r in enumerate(all_recs) if r.get("sector_breakdown") or r.get("category") == "盘前策略"]
+        if not pm_recs:
+            st.info("暂无盘前策略锚定。请录入盘前策略或先在「📝 每日复盘」录入昨晚复盘。")
+        else:
+            pm_s1, pm_s2 = st.columns([4, 1])
+            pm_pos = pm_s1.selectbox(
+                "选择盘前策略来源（默认最新）",
+                options=list(range(len(pm_recs))),
+                format_func=lambda i: f"[{pm_recs[i][1].get('category', '每日复盘')}] {pm_recs[i][1].get('review_date', '')} ｜ {pm_recs[i][1].get('title', '')}",
+                key="guru_pm_select",
+            )
+            pm_real_idx, cur_pm = pm_recs[pm_pos]
+            if pm_s2.button("🗑️ 删除该条策略", width="stretch", key="del_pm_rev"):
+                delete_guru_review(pm_real_idx)
+                st.rerun()
+
+            st.caption(
+                f"适用策略：**`{cur_pm.get('title', '')}`**（{cur_pm.get('review_date', '')}） ｜ "
+                f"主攻方向：**`{' 、 '.join(cur_pm.get('themes', [])) or '—'}`**"
+            )
+
+            # 1. 盘前核心：分板块早盘硬锚定验证表
+            sec_bd = cur_pm.get("sector_breakdown") or []
+            if sec_bd:
+                st.markdown("#### 🔥 分板块早盘硬锚定验证表（开盘 15~20 分钟谁先达标，资金就真去哪）")
+                st.dataframe(pd.DataFrame(sec_bd), width="stretch", hide_index=True)
+
+            # 2. 仓位与早盘风控纪律
+            m_pts = cur_pm.get("market_points") or []
+            if m_pts:
+                st.markdown("#### 🛡️ 早盘量能锚点与仓位铁律")
+                for pt in m_pts:
+                    st.markdown(f"- {pt}")
+
+            if cur_pm.get("ai_summary"):
+                st.markdown("#### 🤖 AI 盘前策略总结")
+                st.markdown(cur_pm["ai_summary"])
 
 # ------------------------------------------------------------------
 # Tab 4: K 线与计划线看盘
