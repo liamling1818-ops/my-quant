@@ -13,9 +13,9 @@ class CNEquityFetcher(BaseFetcher):
     name = "CNEquityFetcher"
     priority = 0
 
-    def __init__(self, config_path: Path | str | None = None, adjust: str = "qfq"):
+    def __init__(self, config_path: Path | str | None = None, adjust: str | None = "qfq"):
         self.config_path = Path(config_path or settings.cnequity_config)
-        self.adjust = adjust
+        self.adjust = None if (adjust is None or str(adjust).lower() == "none") else adjust
 
     def _fetch_raw(self, symbol: str, start_date: str, end_date: str) -> pd.DataFrame:
         if not self.config_path.exists():
@@ -40,6 +40,14 @@ class CNEquityFetcher(BaseFetcher):
 
     def _normalize(self, raw_df: pd.DataFrame) -> pd.DataFrame:
         df = raw_df.rename(columns={"trade_date": "date"}).copy()
-        if "pct_chg" not in df.columns and "close" in df.columns:
+        # CNEquity 在开启 qfq/hfq 时会将复权价放在 adj_* 列中，需覆盖标准 OHLC 列
+        if self.adjust:
+            for col in ("open", "high", "low", "close"):
+                adj_col = f"adj_{col}"
+                if adj_col in df.columns:
+                    df[col] = pd.to_numeric(df[adj_col], errors="coerce").combine_first(
+                        pd.to_numeric(df[col], errors="coerce")
+                    )
+        if "close" in df.columns:
             df["pct_chg"] = pd.to_numeric(df["close"], errors="coerce").pct_change() * 100
         return df
