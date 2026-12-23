@@ -37,6 +37,16 @@ from monitor.data_service import MonitorDataService
 from monitor.live_radar import LiveMonitorRadar
 from monitor.market_scanner import ALL_LAKE_CONFIG, AllMarketThemeScanner
 from monitor.plan_store import load_watch_plan, save_watch_plan
+from monitor.portfolio_journal import (
+    ai_diagnose_position_with_llm,
+    analyze_position_intraday,
+    compute_technical_levels,
+    delete_trade_record,
+    load_portfolio,
+    record_trade,
+    resolve_stock_by_name_or_code,
+    update_position_levels,
+)
 from monitor.sector_catalog import DEFAULT_CATALOG
 from monitor.tactical_radar import TacticalClosedLoopRadar, grade_signal_journal
 from monitor.zt_summary import (
@@ -184,10 +194,11 @@ with st.sidebar:
         st.caption("暂无高手复盘归档，可在「🧠 每日高手复盘拆解」页录入解析。")
 
 
-# ==================== 主区：5 个实战页签 ====================
-tab_live, tab_zt, tab_scan, tab_guru, tab_chart = st.tabs(
+# ==================== 主区：6 个实战页签 ====================
+tab_live, tab_pos, tab_zt, tab_scan, tab_guru, tab_chart = st.tabs(
     [
         "🚨 实时盯盘中心（竞价/盘中）",
+        "💼 我的持仓与复盘",
         "📋 涨停原因与梯队复盘",
         "🔥 全市场题材 & 强股/断板选股",
         "🧠 每日高手复盘拆解",
@@ -463,9 +474,140 @@ with tab_live:
                     else:
                         st.caption("明日 9:25~11:00 刷新战术雷达触发信号后，会自动记录到此台账供盘后批改校准。")
 
-        # ==================== 战线 2：全市场盘后选股观察池（模型A+B） ====================
+        # ==================== 战线 2：三方向随机应变选股池 + 每日观察池 ====================
         with sub_line2:
-            st.markdown("### 🏆 每日观察池（全市场模型 A/B 自动选股 · 带选股原因与买卖计划）")
+            st.markdown("### 🧭 三方向随机应变选股池（全备好！盘中看大盘强/平/弱秒切对应方向）")
+            r3_c1, r3_c2 = st.columns([3, 1.3])
+            r3_c1.caption("同时生成「🔥进攻 / 🌤️回调修复 / 🛡️逆指数」3 个独立不重复选股池（含实时盘口、点股直看 K 线、一键导同花顺 PNG）")
+            run_3pool_btn = r3_c2.button("🔄 生成/刷新三方向池", type="primary", width="stretch", key="btn_refresh_3pools")
+
+            if run_3pool_btn or "three_regime_pools" not in st.session_state:
+                with st.spinner("正在全市场扫描三大方向（进攻 / 回调修复 / 逆指数）并拉取实时盘口..."):
+                    st.session_state["three_regime_pools"] = tactical.scan_three_regime_pools(top_n_each=8, with_live_quotes=True)
+
+            p3_res = st.session_state.get("three_regime_pools") or {}
+            if "error" in p3_res:
+                st.warning(p3_res["error"])
+            elif p3_res:
+                st.caption(
+                    f"数据基准日：`{p3_res.get('latest_date', '')}` ｜ "
+                    f"🔥进攻：`{'/'.join(p3_res.get('attack_themes', []))}` ｜ "
+                    f"🌤️修复：其余 {len(p3_res.get('repair_themes', []))} 个主线全覆盖 ｜ "
+                    f"🛡️逆指数(动态实测)：`{' 、 '.join(p3_res.get('defense_detail') or p3_res.get('defense_themes', []))}`"
+                )
+                tab_pa, tab_pb, tab_pc = st.tabs(
+                    [
+                        f"🔥 方向A · 大盘强进攻 ({len(p3_res.get('attack_df', pd.DataFrame()))}只)",
+                        f"🌤️ 方向B · 震荡回调修复 ({len(p3_res.get('repair_df', pd.DataFrame()))}只)",
+                        f"🛡️ 方向C · 大盘弱逆指数 ({len(p3_res.get('defense_df', pd.DataFrame()))}只)",
+                    ]
+                )
+
+                def _render_regime_pool_tab(pool_df: pd.DataFrame, tab_key: str, png_title: str, tip_text: str):
+                    st.caption(tip_text)
+                    if pool_df is None or pool_df.empty:
+                        st.info("该方向当前暂无满足严苛形态条件的标的。")
+                        return
+                    show_cols = [c for c in pool_df.columns if not c.startswith("_")]
+                    show_df = pool_df[show_cols]
+                    pairs = list(zip(show_df["代码"].astype(str).tolist(), show_df["名称"].astype(str).tolist()))
+                    e1, e2, _ = st.columns([1.6, 1.3, 3])
+                    t_tag = datetime.now().strftime("%Y%m%d")
+                    e1.download_button(
+                        label=f"🖼️ 导出同花顺识图 PNG ({len(pairs)}只)",
+                        data=_build_ths_ocr_png(pairs, title=f"{png_title} {t_tag}"),
+                        file_name=f"ths_{tab_key}_{t_tag}.png",
+                        mime="image/png",
+                        width="stretch",
+                        key=f"dl_png_{tab_key}",
+                    )
+                    e2.download_button(
+                        label=f"📥 导出代码 .txt ({len(pairs)}只)",
+                        data=_build_ths_txt([c for c, _ in pairs]),
+                        file_name=f"ths_{tab_key}_{t_tag}.txt",
+                        mime="text/plain",
+                        width="stretch",
+                        key=f"dl_txt_{tab_key}",
+                    )
+                    sel_p = st.dataframe(
+                        show_df,
+                        width="stretch",
+                        hide_index=True,
+                        on_select="rerun",
+                        selection_mode="single-row",
+                        key=f"tbl_3pool_{tab_key}",
+                        column_config={
+                            "评分": st.column_config.ProgressColumn("评分", min_value=0, max_value=100, format="%.1f"),
+                            "现价": st.column_config.NumberColumn(format="%.2f"),
+                            "开盘(%)": st.column_config.NumberColumn(format="%+.2f%%"),
+                            "实时(%)": st.column_config.NumberColumn(format="%+.2f%%"),
+                            "主动买(%)": st.column_config.NumberColumn(format="%.1f%%"),
+                            "形态与选股原因": st.column_config.TextColumn("形态与选股原因", width="large"),
+                        },
+                    )
+                    s_rows = sel_p.selection.rows if (sel_p and hasattr(sel_p, "selection")) else []
+                    if s_rows:
+                        r_idx = s_rows[0]
+                        full_row = pool_df.iloc[r_idx]
+                        sc6 = str(full_row["代码"]).strip()
+                        snm = str(full_row["名称"]).strip()
+                        with st.container(border=True):
+                            st.markdown(f"#### 📈 {sc6} {snm}（{full_row['所属主线']}）· K 线与买卖计划线")
+                            df_l3 = tactical.scanner.load_all_recent_bars(lookback_calendar_days=90)
+                            df_k3 = df_l3[df_l3["code6"] == sc6].sort_values("trade_date").copy() if not df_l3.empty else pd.DataFrame()
+                            if df_k3.empty:
+                                st.warning(f"暂无 {sc6} 本地日线数据。")
+                            else:
+                                df_k3["ma5"] = df_k3["close"].rolling(5).mean()
+                                df_k3["ma10"] = df_k3["close"].rolling(10).mean()
+                                df_k3["ma20"] = df_k3["close"].rolling(20).mean()
+                                fig3 = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.04, row_heights=[0.74, 0.26])
+                                fig3.add_trace(
+                                    go.Candlestick(
+                                        x=df_k3["trade_date"], open=df_k3["open"], high=df_k3["high"],
+                                        low=df_k3["low"], close=df_k3["close"], name="K线",
+                                        increasing_line_color="#ef4444", decreasing_line_color="#22c55e",
+                                    ),
+                                    row=1, col=1,
+                                )
+                                for mc, mcolor in [("ma5", "#f59e0b"), ("ma10", "#3b82f6"), ("ma20", "#a855f7")]:
+                                    fig3.add_trace(
+                                        go.Scatter(x=df_k3["trade_date"], y=df_k3[mc], mode="lines", name=mc.upper(), line=dict(width=1.4, color=mcolor)),
+                                        row=1, col=1,
+                                    )
+                                b_lo, b_hi = float(full_row.get("_buy_low", 0)), float(full_row.get("_buy_high", 0))
+                                sl_v, tp_v = float(full_row.get("止损位", 0)), float(full_row.get("止盈位", 0))
+                                if b_lo > 0 and b_hi > b_lo:
+                                    fig3.add_hrect(y0=b_lo, y1=b_hi, fillcolor="rgba(34, 197, 94, 0.14)", line_width=0, annotation_text=f"买区 {b_lo:.2f}~{b_hi:.2f}", annotation_position="top left", row=1, col=1)
+                                if sl_v > 0:
+                                    fig3.add_hline(y=sl_v, line_dash="dash", line_color="#ef4444", annotation_text=f"止损 {sl_v:.2f}", row=1, col=1)
+                                if tp_v > 0:
+                                    fig3.add_hline(y=tp_v, line_dash="dash", line_color="#8b5cf6", annotation_text=f"止盈 {tp_v:.2f}", row=1, col=1)
+                                vc3 = ["#ef4444" if c >= o else "#22c55e" for c, o in zip(df_k3["close"], df_k3["open"])]
+                                vf3 = "volume" if "volume" in df_k3.columns else "amount"
+                                fig3.add_trace(go.Bar(x=df_k3["trade_date"], y=df_k3[vf3], name="量能", marker_color=vc3), row=2, col=1)
+                                fig3.update_layout(height=440, xaxis_rangeslider_visible=False, margin=dict(l=16, r=16, t=24, b=16), legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1))
+                                st.plotly_chart(fig3, width="stretch")
+                                st.info(f"**形态原因**：{full_row['形态与选股原因']} ｜ **计划买区**：{full_row['计划买区']} ｜ **止损**：{sl_v:.2f} ｜ **止盈**：{tp_v:.2f}")
+
+                with tab_pa:
+                    _render_regime_pool_tab(
+                        p3_res.get("attack_df"), "attack", "方向A-大盘强进攻池",
+                        "🔥 大盘强/午后V反拉升时优先看这里：当前最强主线内，近1月连板/强股缩量回踩止跌 + 低位多头蓄势。",
+                    )
+                with tab_pb:
+                    _render_regime_pool_tab(
+                        p3_res.get("repair_df"), "repair", "方向B-回调修复池",
+                        "🌤️ 大盘窄幅震荡/高低切轮动时优先看这里：近几日充分回调的老主线内，缩量回踩均线+止跌信号低吸。",
+                    )
+                with tab_pc:
+                    _render_regime_pool_tab(
+                        p3_res.get("defense_df"), "defense", "方向C-逆指数防御池",
+                        "🛡️ 大盘弱/高潮次日强分歧时优先看这里：大消费/海南/医药逆指数方向内，强股缩量回踩止跌(含强首板)与多头蓄势。",
+                    )
+
+            st.divider()
+            st.markdown("### 🏆 持久化每日观察池（全市场模型 A/B 自动选股 · 可与自选长期跟踪）")
             w_c1, w_c2 = st.columns([3, 1.3])
             w_c1.caption("每日盘后一键扫全市场 5300+ 非 ST 股，选出「N字缩量回踩 / 断板缩量企稳」强股；点击任意一行直看 K 线与计划线")
             run_swing_btn = w_c2.button("🔍 运行盘后选股并同步观察池", type="primary", width="stretch")
@@ -637,7 +779,347 @@ with tab_live:
                                 st.info(f"**选股原因与买点**：{plan_item.reason.replace('[自动选股] ', '')} ｜ **风控止盈**：{plan_item.sell_plan}")
 
 # ------------------------------------------------------------------
-# Tab 2: 每日热门板块墙 + 分板块独立趋势小图 + 单日涨停梯队复盘
+# Tab 2: 我的持仓与买卖复盘（极简录入名字+成本 -> 自动算压力/止盈/止损 + 1分钟自动刷新盘面分析 + API预留）
+# ------------------------------------------------------------------
+with tab_pos:
+    p_h1, p_h2, p_h3 = st.columns([2.6, 1.3, 1.0])
+    p_h1.subheader("💼 我的持仓与盘中分钟级自动诊断")
+    auto_1m_monitor = p_h2.toggle("⏱️ 盘中 1 分钟自动刷新分析", value=False, key="pos_auto_1m_toggle")
+    manual_pos_refresh = p_h3.button("🔄 立即刷新", type="primary", width="stretch", key="pos_manual_refresh_btn")
+
+    all_stock_names_map = tactical.scanner.meta_cache.get_all_non_st_stocks()
+    df_pos_lake = tactical.scanner.load_all_recent_bars(lookback_calendar_days=90) if tactical.scanner.is_lake_ready() else pd.DataFrame()
+
+    # ---------- 区块 1：极简录入（只需输“股票名字 + 成本”，自动分析得出压力位/止盈/止损） ----------
+    pf_init = load_portfolio()
+    with st.expander("➕ 快速录入持仓 / 记一笔买卖（只需输名字和成本，系统自动算止盈止损）", expanded=(len(pf_init.get("positions", [])) == 0)):
+        c_in1, c_in2, c_in3, c_in4 = st.columns([1.4, 1.0, 1.0, 1.0])
+        in_query = c_in1.text_input("股票名称（或 6 位代码）", placeholder="直接输名字，如 麦迪科技 / 金健米业", key="pos_in_query").strip()
+        in_cost_val = c_in2.number_input("成本 / 成交价", min_value=0.0, value=0.0, step=0.01, format="%.3f", key="pos_in_price")
+        in_shares = c_in3.number_input("股数（可选，默认100）", min_value=100, value=100, step=100, key="pos_in_shares")
+        in_action = c_in4.selectbox("操作类型", options=["买入", "加仓", "减仓做T", "清仓卖出"], key="pos_in_action")
+
+        matched_c6, matched_nm = resolve_stock_by_name_or_code(in_query, all_stock_names_map)
+        auto_tech = None
+        if matched_c6:
+            sub_in = df_pos_lake[df_pos_lake["code6"] == matched_c6].sort_values("trade_date") if not df_pos_lake.empty else pd.DataFrame()
+            auto_tech = compute_technical_levels(sub_in, cost_price=(in_cost_val if in_cost_val > 0 else 0.0))
+            st.success(
+                f"✅ 已识别：**{matched_c6} {matched_nm}**（最新收盘 `{auto_tech['last_close']}`）｜ "
+                f"系统自动分析 → 短期压力位 **`{auto_tech['resistance']}`** ｜ 建议止盈 **`{auto_tech['take_profit']}`** ｜ 建议止损 **`{auto_tech['stop_loss']}`**\n\n"
+                f"技术依据：`{auto_tech['level_note']}`"
+            )
+        elif in_query:
+            st.warning(f"未在全市场名录中匹配到“{in_query}”，请检查名称或直接输入 6 位股票代码。")
+
+        c_n1, c_n2, c_n3 = st.columns([1.1, 1.8, 1.5])
+        in_date = c_n1.date_input("操作日期", value=datetime.now().date(), key="pos_in_date")
+        in_reason = c_n2.text_input("买入/卖出理由（选填）", placeholder="如：机器人回踩5日线低吸", key="pos_in_reason")
+        in_note = c_n3.text_input("复盘心得（选填）", placeholder="记录当时的盘面观察", key="pos_in_note")
+
+        if st.button("💾 保存并自动生成止盈止损", type="primary", key="pos_save_btn"):
+            if not matched_c6 or in_cost_val <= 0:
+                st.error("请输入正确的股票名称（或代码）以及大于 0 的成本/成交价。")
+            else:
+                # 若是买入/加仓，自动用系统分析出的压力位、止盈位、止损位落盘
+                t_res = auto_tech["resistance"] if auto_tech else None
+                t_tp = auto_tech["take_profit"] if auto_tech else None
+                t_sl = auto_tech["stop_loss"] if auto_tech else None
+                record_trade(
+                    code=matched_c6,
+                    name=matched_nm,
+                    action=in_action,
+                    price=in_cost_val,
+                    shares=int(in_shares),
+                    trade_date=in_date.strftime("%Y-%m-%d"),
+                    reason=in_reason,
+                    review_note=in_note,
+                    resistance=t_res,
+                    take_profit=t_tp,
+                    stop_loss=t_sl,
+                )
+                st.success(
+                    f"已保存：{in_action} {matched_c6} {matched_nm} @ {in_cost_val:.3f}（自动标定压力 {t_res} / 止盈 {t_tp} / 止损 {t_sl}）"
+                )
+                st.rerun()
+
+    # ---------- 区块 2：1 分钟局部自动刷新监控区（@st.fragment） ----------
+    @st.fragment(run_every=(60 if auto_1m_monitor else None))
+    def _render_live_portfolio_monitor():
+        pf_data = load_portfolio()
+        positions = pf_data.get("positions", [])
+        trades = pf_data.get("trades", [])
+        refresh_ts = datetime.now().strftime("%H:%M:%S")
+        mode_hint = "🟢 盘中 1 分钟自动刷新已开启" if auto_1m_monitor else "⚪ 手动刷新模式（盘中可打开上方 1 分钟自动刷新开关）"
+        st.caption(f"{mode_hint} ｜ 最近盘面诊断时间：`{refresh_ts}` ｜ AI 接口状态：`{'已接入API' if is_llm_configured() else '本地规则引擎(已预留API接口)'}`")
+
+        pos_codes = [str(p.get("code", "")).strip() for p in positions if str(p.get("code", "")).strip()]
+        pos_quotes = svc.fetch_live_quotes(pos_codes) if pos_codes else {}
+
+        total_mv = 0.0
+        total_cost = 0.0
+        pos_rows = []
+        tech_cache: dict[str, dict] = {}
+        diag_cache: dict[str, dict] = {}
+
+        for p in positions:
+            c6 = str(p.get("code", "")).strip()
+            nm = str(p.get("name", c6)).strip()
+            sh = int(p.get("shares", 0) or 0)
+            cost_p = float(p.get("cost_price", 0.0) or 0.0)
+            q = pos_quotes.get(c6, {})
+            df_c = df_pos_lake[df_pos_lake["code6"] == c6].sort_values("trade_date") if (not df_pos_lake.empty and c6) else pd.DataFrame()
+            tech = compute_technical_levels(df_c, cost_price=cost_p)
+            tech_cache[c6] = tech
+            diag = analyze_position_intraday(p, q, tech)
+            diag_cache[c6] = diag
+
+            now_p = float(q.get("now", 0.0) or 0.0) or (tech["last_close"] if tech["last_close"] > 0 else cost_p)
+            pct_today = float(q.get("pct_chg", 0.0) or 0.0)
+            buy_p = float(q.get("buy_pressure_pct", 50.0) or 50.0)
+            res_p = float(p.get("resistance", 0.0) or 0.0) or tech["resistance"]
+            tp_p = float(p.get("take_profit", 0.0) or 0.0) or tech["take_profit"]
+            sl_p = float(p.get("stop_loss", 0.0) or 0.0) or tech["stop_loss"]
+
+            mv = now_p * sh
+            cost_amt = cost_p * sh
+            pnl_amt = mv - cost_amt
+            pnl_pct = ((now_p / cost_p - 1.0) * 100.0) if cost_p > 0 else 0.0
+            to_res_pct = ((res_p / now_p - 1.0) * 100.0) if (now_p > 0 and res_p > 0) else 0.0
+            to_sl_pct = ((sl_p / now_p - 1.0) * 100.0) if (now_p > 0 and sl_p > 0) else 0.0
+
+            total_mv += mv
+            total_cost += cost_amt
+            pos_rows.append(
+                {
+                    "实时操作信号": diag["action"],
+                    "代码": c6,
+                    "名称": nm,
+                    "成本价": round(cost_p, 3),
+                    "现价": round(now_p, 2),
+                    "今日(%)": round(pct_today, 2),
+                    "浮盈亏(%)": round(pnl_pct, 2),
+                    "主动买(%)": round(buy_p, 1),
+                    "短期压力位": round(res_p, 2),
+                    "距压力(%)": round(to_res_pct, 1),
+                    "止盈位": round(tp_p, 2),
+                    "止损位": round(sl_p, 2),
+                    "距止损(%)": round(to_sl_pct, 1),
+                    "自动盘面分析": diag["summary"],
+                }
+            )
+
+        total_pnl = total_mv - total_cost
+        total_pnl_pct = (total_pnl / total_cost * 100.0) if total_cost > 0 else 0.0
+        realized_total = sum(float(t.get("realized_pnl") or 0.0) for t in trades if t.get("realized_pnl") is not None)
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("当前持仓总市值", f"¥{total_mv:,.1f}")
+        m2.metric("当前总浮盈亏", f"¥{total_pnl:+,.1f}", delta=f"{total_pnl_pct:+.2f}%", delta_color="inverse")
+        m3.metric("持仓只数", f"{len(positions)} 只")
+        m4.metric("历史已结清盈亏", f"¥{realized_total:+,.1f}")
+
+        st.markdown("### 📋 当前持仓实时监控（点击任意一行展开 K 线复盘、买卖点标记与 AI 诊断）")
+        if not pos_rows:
+            st.info("当前持仓为空。直接在上方输入「股票名字 + 成本价」即可自动分析止盈止损并开启盘中分钟级监控。")
+            return
+
+        pos_df = pd.DataFrame(pos_rows)
+        pos_sel = st.dataframe(
+            pos_df,
+            width="stretch",
+            hide_index=True,
+            on_select="rerun",
+            selection_mode="single-row",
+            key="my_pos_table_select",
+            column_config={
+                "今日(%)": st.column_config.NumberColumn(format="%+.2f%%"),
+                "浮盈亏(%)": st.column_config.NumberColumn(format="%+.2f%%"),
+                "主动买(%)": st.column_config.NumberColumn(format="%.1f%%"),
+                "距压力(%)": st.column_config.NumberColumn(format="%+.1f%%"),
+                "距止损(%)": st.column_config.NumberColumn(format="%+.1f%%"),
+                "自动盘面分析": st.column_config.TextColumn("自动盘面分析", width="large"),
+            },
+        )
+
+        sel_idx = pos_sel.selection.rows[0] if (pos_sel and hasattr(pos_sel, "selection") and pos_sel.selection.rows) else 0
+        sel_pos = positions[sel_idx]
+        sel_c6 = str(sel_pos.get("code", "")).strip()
+        sel_nm = str(sel_pos.get("name", sel_c6)).strip()
+        sel_tech = tech_cache.get(sel_c6, {})
+        sel_diag = diag_cache.get(sel_c6, {})
+        sel_q = pos_quotes.get(sel_c6, {})
+        cur_res = float(sel_pos.get("resistance", 0.0) or 0.0) or float(sel_tech.get("resistance", 0.0))
+        cur_tp = float(sel_pos.get("take_profit", 0.0) or 0.0) or float(sel_tech.get("take_profit", 0.0))
+        cur_sl = float(sel_pos.get("stop_loss", 0.0) or 0.0) or float(sel_tech.get("stop_loss", 0.0))
+        cur_cost = float(sel_pos.get("cost_price", 0.0) or 0.0)
+
+        with st.container(border=True):
+            st.markdown(f"#### 📈 {sel_c6} {sel_nm} · 持仓 K 线复盘与实时盘面诊断")
+            st.info(
+                f"**{sel_diag.get('action', '')}** ｜ {sel_diag.get('summary', '')}\n\n"
+                f"📐 技术参考：`{sel_tech.get('level_note', '')}` ｜ 五档委买 `{sel_diag.get('bid_wan', 0):.0f}万` vs 委卖 `{sel_diag.get('ask_wan', 0):.0f}万`"
+            )
+
+            # 预留的 AI 大模型一键深度诊断入口（接入 API 后自动启用）
+            if st.button(f"🤖 AI 深度诊断 {sel_nm}（已预留大模型 API 接口）", key=f"ai_diag_btn_{sel_c6}"):
+                with st.spinner("正在生成盘面诊断..."):
+                    ai_res = ai_diagnose_position_with_llm(sel_pos, sel_q, sel_tech, sel_diag)
+                if ai_res["ok"]:
+                    st.success(f"**[{ai_res['mode']}]**：\n\n{ai_res['text']}")
+                else:
+                    st.warning(ai_res["text"])
+
+            k_left, k_right = st.columns([2.8, 1.2])
+            with k_left:
+                df_pk = df_pos_lake[df_pos_lake["code6"] == sel_c6].sort_values("trade_date").copy() if not df_pos_lake.empty else pd.DataFrame()
+                if df_pk.empty:
+                    df_pk = svc.get_cached_daily(sel_c6, lookback_days=90)
+                    if not df_pk.empty and "date" in df_pk.columns:
+                        df_pk = df_pk.rename(columns={"date": "trade_date"})
+                if df_pk.empty:
+                    st.warning(f"暂无 {sel_c6} 本地日线数据。")
+                else:
+                    df_pk["ma5"] = df_pk["close"].rolling(5).mean()
+                    df_pk["ma10"] = df_pk["close"].rolling(10).mean()
+                    df_pk["ma20"] = df_pk["close"].rolling(20).mean()
+                    fig_p = make_subplots(
+                        rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.04, row_heights=[0.74, 0.26]
+                    )
+                    fig_p.add_trace(
+                        go.Candlestick(
+                            x=df_pk["trade_date"],
+                            open=df_pk["open"],
+                            high=df_pk["high"],
+                            low=df_pk["low"],
+                            close=df_pk["close"],
+                            name="K线",
+                            increasing_line_color="#ef4444",
+                            decreasing_line_color="#22c55e",
+                        ),
+                        row=1, col=1,
+                    )
+                    for mc, mcolor in [("ma5", "#f59e0b"), ("ma10", "#3b82f6"), ("ma20", "#a855f7")]:
+                        fig_p.add_trace(
+                            go.Scatter(
+                                x=df_pk["trade_date"], y=df_pk[mc], mode="lines",
+                                name=mc.upper(), line=dict(width=1.3, color=mcolor),
+                            ),
+                            row=1, col=1,
+                        )
+                    if cur_cost > 0:
+                        fig_p.add_hline(y=cur_cost, line_dash="dot", line_color="#0ea5e9", annotation_text=f"成本 {cur_cost:.2f}", annotation_position="top left", row=1, col=1)
+                    if cur_res > 0:
+                        fig_p.add_hline(y=cur_res, line_dash="dash", line_color="#f97316", annotation_text=f"短期压力 {cur_res:.2f}", annotation_position="top right", row=1, col=1)
+                    if cur_tp > 0:
+                        fig_p.add_hline(y=cur_tp, line_dash="dash", line_color="#8b5cf6", annotation_text=f"止盈位 {cur_tp:.2f}", annotation_position="bottom right", row=1, col=1)
+                    if cur_sl > 0:
+                        fig_p.add_hline(y=cur_sl, line_dash="dash", line_color="#ef4444", annotation_text=f"止损位 {cur_sl:.2f}", annotation_position="bottom left", row=1, col=1)
+
+                    stock_trades = [t for t in trades if str(t.get("code", "")).strip() == sel_c6]
+                    buy_pts = [t for t in stock_trades if t.get("action") in ("买入", "加仓")]
+                    sell_pts = [t for t in stock_trades if t.get("action") in ("减仓做T", "清仓卖出")]
+                    if buy_pts:
+                        fig_p.add_trace(
+                            go.Scatter(
+                                x=[t["trade_date"] for t in buy_pts],
+                                y=[float(t["price"]) for t in buy_pts],
+                                mode="markers+text",
+                                name="买入点(B)",
+                                text=[f"B {float(t['price']):.2f}" for t in buy_pts],
+                                textposition="bottom center",
+                                marker=dict(symbol="triangle-up", size=12, color="#16a34a"),
+                            ),
+                            row=1, col=1,
+                        )
+                    if sell_pts:
+                        fig_p.add_trace(
+                            go.Scatter(
+                                x=[t["trade_date"] for t in sell_pts],
+                                y=[float(t["price"]) for t in sell_pts],
+                                mode="markers+text",
+                                name="卖出点(S)",
+                                text=[f"S {float(t['price']):.2f}" for t in sell_pts],
+                                textposition="top center",
+                                marker=dict(symbol="triangle-down", size=12, color="#dc2626"),
+                            ),
+                            row=1, col=1,
+                        )
+                    v_cols_p = ["#ef4444" if c >= o else "#22c55e" for c, o in zip(df_pk["close"], df_pk["open"])]
+                    vol_f_p = "volume" if "volume" in df_pk.columns else "amount"
+                    fig_p.add_trace(go.Bar(x=df_pk["trade_date"], y=df_pk[vol_f_p], name="量能", marker_color=v_cols_p), row=2, col=1)
+                    fig_p.update_layout(
+                        height=470,
+                        xaxis_rangeslider_visible=False,
+                        margin=dict(l=16, r=16, t=24, b=16),
+                        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+                    )
+                    st.plotly_chart(fig_p, width="stretch")
+
+            with k_right:
+                st.markdown("**✏️ 微调点位与复盘笔记**")
+                ed_cost = st.number_input("持仓成本", min_value=0.01, value=max(cur_cost, 0.01), step=0.01, format="%.3f", key=f"ed_cost_{sel_c6}")
+                ed_sh = st.number_input("持仓股数", min_value=100, value=max(int(sel_pos.get("shares", 100)), 100), step=100, key=f"ed_sh_{sel_c6}")
+                ed_res = st.number_input("短期压力位", min_value=0.0, value=float(cur_res), step=0.01, format="%.2f", key=f"ed_res_{sel_c6}")
+                ed_tp = st.number_input("止盈位", min_value=0.0, value=float(cur_tp), step=0.01, format="%.2f", key=f"ed_tp_{sel_c6}")
+                ed_sl = st.number_input("止损位", min_value=0.0, value=float(cur_sl), step=0.01, format="%.2f", key=f"ed_sl_{sel_c6}")
+                ed_note = st.text_area(
+                    "复盘记录",
+                    value=str(sel_pos.get("review_note") or sel_pos.get("buy_reason") or ""),
+                    height=100,
+                    key=f"ed_note_{sel_c6}",
+                )
+                if st.button("💾 保存点位与复盘", type="primary", width="stretch", key=f"save_pos_{sel_c6}"):
+                    update_position_levels(
+                        code=sel_c6,
+                        resistance=ed_res,
+                        take_profit=ed_tp,
+                        stop_loss=ed_sl,
+                        review_note=ed_note,
+                        cost_price=ed_cost,
+                        shares=int(ed_sh),
+                    )
+                    st.success(f"已更新 {sel_c6} {sel_nm}！")
+                    st.rerun()
+
+    _render_live_portfolio_monitor()
+
+    # ---------- 区块 3：历史买卖流水与交易复盘台账 ----------
+    st.divider()
+    st.markdown("### 🧾 历史买卖点流水与复盘日志")
+    trades_all = load_portfolio().get("trades", [])
+    if not trades_all:
+        st.caption("暂无交易流水记录。")
+    else:
+        tr_rows = [
+            {
+                "日期": t.get("trade_date", ""),
+                "操作": t.get("action", ""),
+                "代码": t.get("code", ""),
+                "名称": t.get("name", ""),
+                "成交价": t.get("price", 0.0),
+                "股数": t.get("shares", 0),
+                "成交额": t.get("amount", 0.0),
+                "已实现盈亏(元)": t.get("realized_pnl") if t.get("realized_pnl") is not None else "—",
+                "买卖理由": t.get("reason", ""),
+                "复盘心得": t.get("review_note", ""),
+            }
+            for t in trades_all
+        ]
+        st.dataframe(pd.DataFrame(tr_rows), width="stretch", hide_index=True)
+        with st.expander("🗑️ 删除单条误录流水"):
+            del_opts = {
+                f"{t.get('trade_date')} {t.get('action')} {t.get('code')} {t.get('name')} @{t.get('price')} ({t.get('shares')}股)": t.get("id")
+                for t in trades_all[:30]
+            }
+            pick_del = st.selectbox("选择要删除的流水记录", options=list(del_opts.keys()), key="pos_del_trade_sel")
+            if st.button("确认删除该条流水", key="pos_del_trade_btn"):
+                delete_trade_record(del_opts[pick_del])
+                st.success("已删除该条流水。")
+                st.rerun()
+
+# ------------------------------------------------------------------
+# Tab 3: 每日热门板块墙 + 分板块独立趋势小图 + 单日涨停梯队复盘
 # ------------------------------------------------------------------
 with tab_zt:
     st.subheader("一周板块热度与情绪周期追踪 · 4 维逐日判定（高度 / 占比 / 掉队率 / 核心反包）")

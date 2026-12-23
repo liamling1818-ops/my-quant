@@ -27,8 +27,10 @@ from monitor.plan_store import load_watch_plan, save_watch_plan
 from monitor.zt_summary import (
     STANDARD_THEMES,
     THEME_HOT_PRIORITY,
+    THEME_MERGE_RULES,
     _assign_themes_3tier,
     _get_candidate_themes_with_hits,
+    load_guru_theme_tags,
     load_theme_overrides,
 )
 
@@ -1306,6 +1308,297 @@ class TacticalClosedLoopRadar:
             "latest_date": latest_date,
             "picks_df": pd.DataFrame(out_rows),
             "synced_count": synced_count,
+        }
+
+    def scan_three_regime_pools(
+        self,
+        top_n_each: int = 8,
+        with_live_quotes: bool = True,
+    ) -> dict:
+        """三方向随机应变选股池（盘中根据大盘强/平/弱随时切换，严格按第一主线去重）：
+        - 方向 A（🔥 大盘强·进攻池）：当前最强主线内，近1月连板/强股缩量回踩止跌 + 未启动低位多头；
+        - 方向 B（🌤️ 大盘中性·回调修复池）：近几日充分回调的老主线内，放量突破->缩量回踩->止跌信号；
+        - 方向 C（🛡️ 大盘弱·逆指数防御池）：大消费/海南/医药等逆指数方向内，强股缩量回踩止跌(含强首板如安记食品)或多头沿5日线蓄势。
+        """
+        if not self.scanner.is_lake_ready():
+            return {"error": "本地全市场数据湖尚未就绪"}
+
+        df = self.scanner.load_all_recent_bars(lookback_calendar_days=50)
+        if df.empty:
+            return {"error": "本地数据湖暂无日线"}
+
+        df = df.sort_values(["code6", "trade_date"]).reset_index(drop=True)
+        latest_date = df["trade_date"].max()
+
+        # 动态划分三大方向板块（覆盖全部 16 大标准主线，零写死白名单、零思维定式）
+        ctx = self.build_context_from_lake(top_themes=6)
+        core_df = ctx.get("core_themes_df", pd.DataFrame()) if "error" not in ctx else pd.DataFrame()
+
+        # 1) 方向 A（进攻）：取当下 3 因子主线综合分排名前 2 的最强主线
+        attack_themes: set[str] = set()
+        if not core_df.empty:
+            for th in core_df["核心主线"].tolist():
+                if th in STANDARD_THEMES and len(attack_themes) < 2:
+                    attack_themes.add(th)
+        if not attack_themes:
+            attack_themes = set(STANDARD_THEMES[:2])
+
+        # 2) 方向 C（逆指数防御）：用近 20 日真实全市场日线计算每条主线的「指数相关性 corr20」与「大盘下跌日超额收益 down_alpha」
+        last20_dates = sorted(df["trade_date"].unique())[-20:]
+        df20 = df[df["trade_date"].isin(last20_dates)].copy()
+        mkt_daily = df20.groupby("trade_date")["pct_chg"].mean()
+        down_days = mkt_daily[mkt_daily < -0.3].index
+
+        cached_meta = self.scanner.meta_cache.data.get("stock_meta", {})
+        overrides = load_theme_overrides()
+        guru_map = load_guru_theme_tags()
+        rules_dict = dict(THEME_MERGE_RULES)
+
+        # 快速给全市场近20日有元数据的股票映射到 16 大主线，计算各主线日收益曲线
+        code_to_th20: dict[str, str] = {}
+        for c6 in df20["code6"].unique():
+            if c6 in overrides:
+                code_to_th20[c6] = overrides[c6]
+            elif c6 in guru_map:
+                code_to_th20[c6] = guru_map[c6]
+            else:
+                m = cached_meta.get(c6)
+                if m:
+                    txt = " ".join(list(m.get("themes", [])) + list(m.get("concepts", [])[:6]))
+                    for th_nm, kws in THEME_MERGE_RULES:
+                        if any(k in txt for k in kws):
+                            code_to_th20[c6] = th_nm
+                            break
+
+        df20["th20"] = df20["code6"].map(code_to_th20)
+        th_daily = (
+            df20[df20["th20"].isin(STANDARD_THEMES)]
+            .groupby(["trade_date", "th20"])["pct_chg"]
+            .mean()
+            .unstack("th20")
+        )
+
+        defense_metrics: list[tuple[float, str, float, float]] = []
+        for th in STANDARD_THEMES:
+            if th in attack_themes:
+                continue
+            if th in th_daily.columns and th_daily[th].dropna().shape[0] >= 10:
+                s = th_daily[th].reindex(mkt_daily.index).dropna()
+                m_aligned = mkt_daily.reindex(s.index)
+                corr20 = float(s.corr(m_aligned)) if len(s) >= 5 else 0.8
+                if np.isnan(corr20):
+                    corr20 = 0.8
+                dd_s = s.reindex(down_days).dropna()
+                dd_m = mkt_daily.reindex(dd_s.index)
+                down_alpha = float((dd_s - dd_m).mean()) if len(dd_s) >= 1 else 0.0
+                # 越抗跌(down_alpha越高) + 与大盘相关性越低(corr20越低) -> 越适合逆指数防御
+                def_sc = down_alpha * 1.5 - corr20 * 2.0
+                defense_metrics.append((def_sc, th, round(corr20, 2), round(down_alpha, 2)))
+            else:
+                defense_metrics.append((-99.0, th, 0.8, 0.0))
+
+        defense_metrics.sort(key=lambda x: x[0], reverse=True)
+        defense_themes = {x[1] for x in defense_metrics[:4]}
+        defense_detail = [f"{th}(相关{c:.2f}/跌市超额{a:+.2f}%)" for _, th, c, a in defense_metrics[:4]]
+
+        # 3) 方向 B（回调修复）：剩余全部标准主线（一个不漏，含房地产、有色化工、汽车零部件等）
+        repair_themes = set(STANDARD_THEMES) - attack_themes - defense_themes
+
+        # 第一步：全市场非 ST 扫描，先筛选出符合任一形态的候选股
+        raw_cands = []
+        for c6, grp in df.groupby("code6", sort=False):
+            if len(grp) < 22 or grp["trade_date"].iloc[-1] != latest_date:
+                continue
+            closes = grp["close"].to_numpy(dtype=float)
+            opens = grp["open"].to_numpy(dtype=float)
+            highs = grp["high"].to_numpy(dtype=float)
+            lows = grp["low"].to_numpy(dtype=float)
+            amts = grp["amount"].to_numpy(dtype=float)
+            pcts = grp["pct_chg"].to_numpy(dtype=float)
+            zts = grp["is_zt"].to_numpy(dtype=bool)
+
+            if zts[-1] or pcts[-1] <= -8.0:
+                continue
+            avg_amt5 = float(np.mean(amts[-5:])) / 1e4
+            max_amt10 = float(np.max(amts[-10:]))
+            max_high10 = float(np.max(highs[-10:]))
+            ma5 = float(np.mean(closes[-5:]))
+            ma10 = float(np.mean(closes[-10:]))
+            ma20 = float(np.mean(closes[-20:]))
+            if avg_amt5 < 8000 or max_amt10 <= 0 or ma20 <= 0:
+                continue
+
+            c_now, o_now, h_now, l_now = float(closes[-1]), float(opens[-1]), float(highs[-1]), float(lows[-1])
+            pct_now = float(pcts[-1])
+            if c_now < ma20 * 0.98:
+                continue
+
+            zt_20 = int(zts[-20:].sum())
+            max_lbc20, cur_s = 0, 0
+            for f in zts[-20:]:
+                cur_s = cur_s + 1 if f else 0
+                if cur_s > max_lbc20:
+                    max_lbc20 = cur_s
+
+            vol_shrink = float(amts[-1] / max_amt10)
+            dd10 = (c_now / max_high10 - 1.0) * 100.0
+            dist_ma5 = (c_now / ma5 - 1.0) * 100.0
+            dist_ma10 = (c_now / ma10 - 1.0) * 100.0
+            is_yang = c_now >= o_now
+            lower_shadow = (min(o_now, c_now) - l_now) / c_now * 100.0
+            has_stop = is_yang or (lower_shadow >= 1.8)
+            ma_bull = (ma5 >= ma10 * 0.995) and (ma10 >= ma20 * 0.99)
+
+            # 宽入口预筛（满足强股回踩止跌 OR 多头沿5日线蓄势）
+            cond_pullback = (zt_20 >= 1) and (vol_shrink <= 0.65) and (min(abs(dist_ma5), abs(dist_ma10)) <= 4.0) and has_stop and (-3.5 <= pct_now <= 5.5)
+            cond_trend = ma_bull and (abs(dist_ma5) <= 2.5) and is_yang and (0.0 <= pct_now <= 4.5) and (vol_shrink <= 0.85) and (avg_amt5 >= 12000)
+            if not (cond_pullback or cond_trend):
+                continue
+
+            raw_cands.append(
+                {
+                    "code": c6,
+                    "name": str(grp["name"].iloc[-1]),
+                    "close": round(c_now, 2),
+                    "high": round(h_now, 2),
+                    "low": round(l_now, 2),
+                    "pct_now": round(pct_now, 2),
+                    "ma5": round(ma5, 2),
+                    "ma10": round(ma10, 2),
+                    "max_high10": round(max_high10, 2),
+                    "zt_20": zt_20,
+                    "max_lbc20": max_lbc20,
+                    "vol_shrink": vol_shrink,
+                    "dd10": dd10,
+                    "dist_ma5": dist_ma5,
+                    "dist_ma10": dist_ma10,
+                    "lower_shadow": lower_shadow,
+                    "ma_bull": ma_bull,
+                    "cond_pullback": cond_pullback,
+                    "cond_trend": cond_trend,
+                }
+            )
+
+        if not raw_cands:
+            empty = pd.DataFrame()
+            return {
+                "latest_date": latest_date,
+                "attack_themes": sorted(attack_themes),
+                "repair_themes": sorted(repair_themes),
+                "defense_themes": sorted(defense_themes),
+                "attack_df": empty,
+                "repair_df": empty,
+                "defense_df": empty,
+            }
+
+        # 第二步：统一走 4 层归类引擎（大神第一顺位）确定每只票的唯一本色主线（彻底杜绝跨池重复）
+        cached_meta = self.scanner.meta_cache.data.get("stock_meta", {})
+        missing = [p["code"] for p in raw_cands if p["code"] not in cached_meta or "themes" not in cached_meta[p["code"]]]
+        for c in missing[:50]:
+            self.scanner.meta_cache.get_stock_meta(c)
+        if missing:
+            self.scanner.meta_cache.save()
+            cached_meta = self.scanner.meta_cache.data.get("stock_meta", {})
+
+        overrides = load_theme_overrides()
+        c_items = []
+        for p in raw_cands:
+            m = cached_meta.get(p["code"]) or {}
+            zt_r = str(m.get("zt_reason", "") or "")
+            hits = _get_candidate_themes_with_hits(zt_r, m.get("concepts", []), "", themes=m.get("themes", []))
+            c_items.append({"code6": p["code"], "zt_reason": zt_r, "candidates": list(hits.keys()), "cand_hits": hits})
+
+        assigned_themes = _assign_themes_3tier(c_items, overrides=overrides)
+
+        pool_a, pool_b, pool_c = [], [], []
+        for p, th in zip(raw_cands, assigned_themes):
+            if th not in STANDARD_THEMES:
+                continue
+            p["theme"] = th
+            c_now = p["close"]
+            buy_lo = round(min(p["ma10"], c_now * 0.985), 2)
+            buy_hi = round(max(p["high"], c_now * 1.025), 2)
+            sl = round(min(p["ma10"] * 0.975, p["low"] * 0.975), 2)
+            tp = round(max(p["max_high10"] * 0.99, c_now * 1.07), 2)
+            p["buy_low"], p["buy_high"], p["stop_loss"], p["take_profit"] = buy_lo, buy_hi, sl, tp
+
+            if th in attack_themes:
+                if p["cond_pullback"]:
+                    sc = 62.0 + min(p["max_lbc20"] * 8.0, 20.0) + (10.0 if p["ma_bull"] else 0.0) + max(0.0, (0.65 - p["vol_shrink"]) * 20.0)
+                    p["morph"] = f"近20日{p['zt_20']}板({p['max_lbc20']}连)｜缩量{int(p['vol_shrink']*100)}%回踩均线止跌"
+                else:
+                    sc = 56.0 + (8.0 if p["zt_20"] >= 1 else 0.0) + min(p["pct_now"] * 2.0, 8.0)
+                    p["morph"] = f"多头沿5日线低位蓄势(缩量{int(p['vol_shrink']*100)}%)"
+                p["score"] = round(min(sc, 100.0), 1)
+                pool_a.append(p)
+            elif th in defense_themes:
+                if p["cond_pullback"] and (-16.0 <= p["dd10"] <= -2.0) and (p["vol_shrink"] <= 0.60):
+                    sc = 60.0 + min(p["zt_20"] * 4.5, 14.0) + max(0.0, (0.60 - p["vol_shrink"]) * 22.0) + min(p["lower_shadow"] * 3.0, 12.0)
+                    p["morph"] = f"强股缩量{int(p['vol_shrink']*100)}%回踩+下影{p['lower_shadow']:.1f}%止跌"
+                elif p["cond_trend"]:
+                    sc = 55.0 + (8.0 if p["zt_20"] >= 1 else 0.0) + min(p["pct_now"] * 2.0, 8.0)
+                    p["morph"] = f"逆指数多头沿5日线蓄势(缩量{int(p['vol_shrink']*100)}%)"
+                else:
+                    continue
+                if th in ("新零售/大消费", "海南自贸"):
+                    sc += 4.0
+                p["score"] = round(min(sc, 100.0), 1)
+                pool_c.append(p)
+            elif th in repair_themes:
+                if p["cond_pullback"] and (-18.0 <= p["dd10"] <= -5.0) and (p["vol_shrink"] <= 0.55) and (-3.5 <= p["pct_now"] <= 3.5):
+                    sc = 58.0 + min(p["max_lbc20"] * 7.0, 18.0) + (8.0 if p["ma_bull"] else 0.0) + max(0.0, (0.55 - p["vol_shrink"]) * 25.0) + min(p["lower_shadow"] * 2.5, 10.0)
+                    p["morph"] = f"回撤{p['dd10']:.1f}%｜缩量{int(p['vol_shrink']*100)}%｜下影{p['lower_shadow']:.1f}%止跌"
+                    p["score"] = round(min(sc, 100.0), 1)
+                    pool_b.append(p)
+
+        top_a = sorted(pool_a, key=lambda x: x["score"], reverse=True)[:top_n_each]
+        top_b = sorted(pool_b, key=lambda x: x["score"], reverse=True)[:top_n_each]
+        top_c = sorted(pool_c, key=lambda x: x["score"], reverse=True)[:top_n_each]
+
+        # 第三步：批量拉取 3 个池子共 <=24 只票的实时盘口快照（1 次请求，极省积分）
+        all_codes = sorted({p["code"] for p in (top_a + top_b + top_c)})
+        live_q = self.svc.fetch_live_quotes(all_codes) if (with_live_quotes and all_codes) else {}
+
+        def _to_df(items: list[dict]) -> pd.DataFrame:
+            rows = []
+            for p in items:
+                q = live_q.get(p["code"], {})
+                now_p = float(q.get("now", 0.0) or 0.0) or p["close"]
+                avg_p = float(q.get("average", 0.0) or 0.0)
+                pct = float(q.get("pct_chg", 0.0) or 0.0)
+                open_c = float(q.get("open_chg", 0.0) or 0.0)
+                buy_p = float(q.get("buy_pressure_pct", 50.0) or 50.0)
+                above_avg = "✅均上" if (avg_p <= 0 or now_p >= avg_p * 0.997) else "⚠️均下"
+                rows.append(
+                    {
+                        "评分": p["score"],
+                        "代码": p["code"],
+                        "名称": p["name"],
+                        "所属主线": p["theme"],
+                        "形态与选股原因": p["morph"],
+                        "现价": round(now_p, 2),
+                        "开盘(%)": round(open_c, 2),
+                        "实时(%)": round(pct, 2),
+                        "均价态": above_avg,
+                        "主动买(%)": round(buy_p, 1),
+                        "计划买区": f"{p['buy_low']}~{p['buy_high']}",
+                        "止损位": p["stop_loss"],
+                        "止盈位": p["take_profit"],
+                        "_buy_low": p["buy_low"],
+                        "_buy_high": p["buy_high"],
+                    }
+                )
+            return pd.DataFrame(rows)
+
+        return {
+            "latest_date": latest_date,
+            "attack_themes": sorted(attack_themes),
+            "repair_themes": sorted(repair_themes),
+            "defense_themes": sorted(defense_themes),
+            "defense_detail": defense_detail,
+            "attack_df": _to_df(top_a),
+            "repair_df": _to_df(top_b),
+            "defense_df": _to_df(top_c),
         }
 
 
