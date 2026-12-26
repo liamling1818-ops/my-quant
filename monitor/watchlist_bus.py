@@ -14,8 +14,10 @@
 
 from __future__ import annotations
 
+import base64
 from datetime import datetime
 import json
+import os
 import platform
 import re
 import sqlite3
@@ -68,12 +70,17 @@ SECTOR_ANCHOR_ETFS: dict[str, str] = {
 }
 
 POSITION_STATUS_OPTIONS: list[str] = ["空仓观察", "已有老仓(可卖)", "今日新仓(T+1)"]
+WATCH_MODE_OPTIONS: list[str] = ["盘中实时盯盘", "尾盘确认模式(14:45)"]
 
 ACTION_BADGE: dict[str, str] = {
     "BUY": "🟢 AI判定：到达买点",
-    "DIP_BUY": "🟢 AI判定：强支撑低吸/做T",
-    "SELL_PROFIT": "🎯 AI判定：建议止盈卖",
-    "SELL_STOP": "🔴 AI判定：建议止损卖",
+    "DIP_BUY": "🟢 AI判定：强支撑低吸",
+    "REVERSE_T_SELL": "⚡ AI判定：高偏离反T高抛50%",
+    "REVERSE_T_BUYBACK": "🟢 AI判定：反T回落接回",
+    "SELL_PARTIAL": "🎯 AI判定：分批止盈50%(余仓跟踪)",
+    "SELL_PROFIT": "🎯 AI判定：建议清仓止盈",
+    "SELL_STOP": "🔴 AI判定：建议止损卖出",
+    "HOLD_STRONG": "🔥 AI判定：该弱不弱·逆势观察",
     "HOLD": "🔵 AI判定：持有观察",
     "WAIT": "⚪ AI判定：继续观望",
 }
@@ -113,6 +120,9 @@ def init_watch_bus_tables() -> None:
             ("buy_price", "REAL NOT NULL DEFAULT 0.0"),
             ("position_status", "TEXT NOT NULL DEFAULT '空仓观察'"),
             ("cost_price", "REAL NOT NULL DEFAULT 0.0"),
+            ("watch_mode", "TEXT NOT NULL DEFAULT '盘中实时盯盘'"),
+            ("reverse_t_sell_price", "REAL NOT NULL DEFAULT 0.0"),
+            ("reverse_t_date", "TEXT NOT NULL DEFAULT ''"),
             ("ai_action", "TEXT NOT NULL DEFAULT 'WAIT'"),
             ("ai_reason", "TEXT NOT NULL DEFAULT ''"),
             ("ai_updated_at", "TEXT NOT NULL DEFAULT ''"),
@@ -122,30 +132,69 @@ def init_watch_bus_tables() -> None:
                 con.execute(f"ALTER TABLE live_watch_queue ADD COLUMN {col} {ddl}")
 
 
-def _send_macos_notification(title: str, message: str) -> None:
-    if platform.system() != "Darwin":
-        return
+def _send_windows_notification(title: str, message: str) -> bool:
+    """在 Windows 下通过内置 PowerShell System.Windows.Forms 发送系统托盘气泡通知（零第三方依赖、不闪黑框）."""
     try:
-        safe_t = title.replace('"', "'")
-        safe_m = message.replace('"', "'")
+        t_b64 = base64.b64encode(title[:64].encode("utf-8")).decode("ascii")
+        m_b64 = base64.b64encode(message[:240].encode("utf-8")).decode("ascii")
+        ps_script = (
+            "[System.Reflection.Assembly]::LoadWithPartialName('System.Windows.Forms') | Out-Null;"
+            "[System.Reflection.Assembly]::LoadWithPartialName('System.Drawing') | Out-Null;"
+            f"$t = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{t_b64}'));"
+            f"$m = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{m_b64}'));"
+            "$n = New-Object System.Windows.Forms.NotifyIcon;"
+            "$n.Icon = [System.Drawing.SystemIcons]::Information;"
+            "$n.BalloonTipIcon = [System.Windows.Forms.ToolTipIcon]::Info;"
+            "$n.BalloonTipTitle = $t;"
+            "$n.BalloonTipText = $m;"
+            "$n.Visible = $true;"
+            "$n.ShowBalloonTip(6000);"
+            "Start-Sleep -Milliseconds 6500;"
+            "$n.Dispose();"
+        )
+        encoded_cmd = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         subprocess.Popen(
-            ["osascript", "-e", f'display notification "{safe_m}" with title "{safe_t}" sound name "Glass"'],
+            ["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", encoded_cmd],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            creationflags=flags,
         )
+        return True
     except Exception:
-        pass
+        return False
+
+
+def _send_desktop_notification(title: str, message: str) -> bool:
+    """跨平台桌面弹窗通知（同时支持 Windows 托盘气泡通知与 macOS Notification Center）."""
+    sys_name = platform.system()
+    if sys_name == "Darwin":
+        try:
+            safe_t = title.replace('"', "'")
+            safe_m = message.replace('"', "'")
+            subprocess.Popen(
+                ["osascript", "-e", f'display notification "{safe_m}" with title "{safe_t}" sound name "Glass"'],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True
+        except Exception:
+            return False
+    if sys_name == "Windows":
+        return _send_windows_notification(title, message)
+    return False
+
+
+# 向后兼容别名
+_send_macos_notification = _send_desktop_notification
 
 
 def send_test_desktop_notification() -> bool:
-    """发送一条测试桌面弹窗，便于确认 macOS 通知与提示音权限正常."""
-    if platform.system() != "Darwin":
-        return False
-    _send_macos_notification(
+    """发送一条测试桌面弹窗，便于确认 Windows / macOS 系统通知权限正常."""
+    return _send_desktop_notification(
         "my_quant 实时盯盘测试提醒",
         "🔔 桌面弹窗通道正常！到达 AI 动态买点、低吸点或防守卖出点时将自动推送。",
     )
-    return True
 
 
 def push_to_watch_radar(items: list[dict[str, Any]]) -> int:
@@ -165,17 +214,20 @@ def push_to_watch_radar(items: list[dict[str, Any]]) -> int:
             pos_status = str(it.get("position_status") or "空仓观察").strip()
             if pos_status not in POSITION_STATUS_OPTIONS:
                 pos_status = "空仓观察"
+            watch_mode = str(it.get("watch_mode") or "盘中实时盯盘").strip()
+            if watch_mode not in WATCH_MODE_OPTIONS:
+                watch_mode = "盘中实时盯盘"
             con.execute(
                 """
                 INSERT INTO live_watch_queue
-                    (symbol, name, source_strategy, buy_price, defense_price, target_price, risk_summary, position_status, cost_price, added_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (symbol, name, source_strategy, buy_price, defense_price, target_price, risk_summary, position_status, cost_price, watch_mode, added_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(symbol) DO UPDATE SET
                     name=excluded.name, source_strategy=excluded.source_strategy,
                     buy_price=excluded.buy_price, defense_price=excluded.defense_price,
                     target_price=excluded.target_price, risk_summary=excluded.risk_summary,
                     position_status=excluded.position_status, cost_price=excluded.cost_price,
-                    added_at=excluded.added_at
+                    watch_mode=excluded.watch_mode, added_at=excluded.added_at
                 """,
                 (
                     sym,
@@ -187,6 +239,7 @@ def push_to_watch_radar(items: list[dict[str, Any]]) -> int:
                     str(it.get("risk_summary") or ""),
                     pos_status,
                     float(it.get("cost_price", 0) or 0),
+                    watch_mode,
                     now_str,
                 ),
             )
@@ -201,24 +254,47 @@ def update_watch_prices(
     target_price: float,
     position_status: str | None = None,
     cost_price: float | None = None,
+    watch_mode: str | None = None,
 ) -> None:
     init_watch_bus_tables()
     with _conn() as con:
         if position_status is not None and cost_price is not None:
             pos = position_status if position_status in POSITION_STATUS_OPTIONS else "空仓观察"
-            con.execute(
-                """
-                UPDATE live_watch_queue
-                SET buy_price = ?, defense_price = ?, target_price = ?, position_status = ?, cost_price = ?
-                WHERE symbol = ?
-                """,
-                (float(buy_price), float(defense_price), float(target_price), pos, float(cost_price), symbol.strip().upper()),
-            )
+            wm = watch_mode if watch_mode in WATCH_MODE_OPTIONS else None
+            if wm is not None:
+                con.execute(
+                    """
+                    UPDATE live_watch_queue
+                    SET buy_price = ?, defense_price = ?, target_price = ?, position_status = ?, cost_price = ?, watch_mode = ?
+                    WHERE symbol = ?
+                    """,
+                    (float(buy_price), float(defense_price), float(target_price), pos, float(cost_price), wm, symbol.strip().upper()),
+                )
+            else:
+                con.execute(
+                    """
+                    UPDATE live_watch_queue
+                    SET buy_price = ?, defense_price = ?, target_price = ?, position_status = ?, cost_price = ?
+                    WHERE symbol = ?
+                    """,
+                    (float(buy_price), float(defense_price), float(target_price), pos, float(cost_price), symbol.strip().upper()),
+                )
         else:
             con.execute(
                 "UPDATE live_watch_queue SET buy_price = ?, defense_price = ?, target_price = ? WHERE symbol = ?",
                 (float(buy_price), float(defense_price), float(target_price), symbol.strip().upper()),
             )
+
+
+def record_reverse_t_sell(symbol: str, sell_price: float) -> None:
+    """记录老仓今日高偏离反T高抛价（传 0 表示清除），用于盘中自动追踪回落 ≥2.0% 接回提醒."""
+    init_watch_bus_tables()
+    today_str = datetime.now().strftime("%Y-%m-%d") if sell_price > 0 else ""
+    with _conn() as con:
+        con.execute(
+            "UPDATE live_watch_queue SET reverse_t_sell_price = ?, reverse_t_date = ? WHERE symbol = ?",
+            (round(float(sell_price), 2), today_str, symbol.strip().upper()),
+        )
 
 
 def remove_from_watch_radar(symbol: str) -> None:
@@ -239,7 +315,7 @@ def load_stock_industries(symbols: list[str]) -> dict[str, dict[str, str]]:
     missing = [s for s in norm_syms if s not in _INDUSTRY_CACHE]
     lake = BASE_DIR / "data" / "cnequity-all"
     if missing and lake.exists():
-        ind_glob = str(lake / "staging/industry_members/**/*.parquet")
+        ind_glob = (lake / "staging/industry_members/**/*.parquet").as_posix()
         sym_sql = ",".join(repr(s) for s in sorted(set(missing)))
         try:
             con = duckdb.connect()
@@ -426,12 +502,24 @@ def list_watch_radar_live(
     else:
         snaps = fetch_tencent_realtime_snapshots(syms) if syms else {}
 
-    # 第 4 层：批量查所属行业 + 15 秒缓存的涨停/炸板池 + 本地湖均线/压力支撑 + 免费分时形态
+    # 第 4 层：批量查所属行业 + 15 秒缓存的涨停/炸板池 + 本地湖均线/压力支撑 + 免费分时形态 + 大盘基准(中证1000/沪深300)
     ind_map = load_stock_industries(syms)
     tech_map = load_local_tech_anchors(syms)
     intraday_map = fetch_tencent_intraday_profiles(syms)
     pools = fetch_shortline_pools()
     anchor_map = build_sector_zt_anchors(pools) if pools.get("ok") else {}
+
+    # 实时基准涨跌幅（用于计算个股「该弱不弱」相对大盘超额强度 RS%）
+    bench_snaps = fetch_tencent_realtime_snapshots(["512100.SH", "510300.SH"])
+    bench_pcts = []
+    for bsym in ("512100.SH", "510300.SH"):
+        bs = bench_snaps.get(bsym, {})
+        b_now, b_pre = float(bs.get("Now", 0) or 0), float(bs.get("LastClose", 0) or 0)
+        if b_now > 0 and b_pre > 0:
+            bench_pcts.append((b_now / b_pre - 1) * 100.0)
+    mkt_bench_pct = round(sum(bench_pcts) / len(bench_pcts), 2) if bench_pcts else 0.0
+    now_hhmm = datetime.now().strftime("%H%M")
+    is_eod_window = ("1440" <= now_hhmm <= "1505") or (now_hhmm >= "1505") or (now_hhmm < "0925")
 
     live_cols = []
     alerts: list[dict[str, Any]] = []
@@ -468,6 +556,7 @@ def list_watch_radar_live(
 
         # 均线 & 短期压力/支撑位锚点（相对当前现价自动筛选最近压力与支撑）
         tech = tech_map.get(sym, {})
+        vol_ratio_5d = 0.0
         if tech and tech.get("ma5", 0) > 0:
             cands = [
                 ("MA5", tech["ma5"]), ("MA10", tech["ma10"]), ("MA20", tech["ma20"]), ("MA60", tech["ma60"]),
@@ -503,31 +592,95 @@ def list_watch_radar_live(
         dp = float(row.get("defense_price") or 0)
         tp = float(row.get("target_price") or 0)
         pos_status = str(row.get("position_status") or "空仓观察")
+        watch_mode = str(row.get("watch_mode") or "盘中实时盯盘")
+        is_eod_mode = "尾盘" in watch_mode
         cost_p = float(row.get("cost_price") or 0)
         pnl_pct = round((now / cost_p - 1) * 100, 2) if (pos_status != "空仓观察" and cost_p > 0 and now > 0) else None
         ai_act = str(row.get("ai_action") or "WAIT").upper()
 
-        # 结合持仓状态 + AI 风控态的快频触发逻辑（SELL_STOP/SELL_PROFIT 期间禁止误报买点）
+        # V2.2 核心：
+        # 1) 「该弱不弱」相对大盘超额强度 RS% 与 缩量假破位宽容识别
+        # 2) 第三部分：阶梯式移动防守线（主升前避免过早贴死MA5，防止海能达12-15式缩量洗盘误杀）
+        # 3) V2.2 高偏离反T（仅反T、禁正T：偏离均价 >= +2.5% 提示高抛50%；回落 >= 2.0% 守防守提示接回）
+        rs_vs_mkt = round(pct - mkt_bench_pct, 2)
+        is_rel_strong = (mkt_bench_pct <= -0.8) and (pct >= 0.0 or rs_vs_mkt >= 1.5) and (vol_ratio_5d < 1.8)
+        is_shrinking_dip = (0 < vol_ratio_5d < 0.80) and (dp > 0 and now >= dp * 0.985)
+        hard_floor_hit = (cost_p > 0 and now > 0 and now <= cost_p * 0.935)
+
+        ma5_val = float(tech.get("ma5") or 0.0) if tech else 0.0
+        ma10_val = float(tech.get("ma10") or 0.0) if tech else 0.0
+        suggested_defense = dp
+        defense_tier_note = "-"
+        if pos_status != "空仓观察" and cost_p > 0 and now > 0:
+            cur_pnl = (now / cost_p - 1.0) * 100.0
+            if cur_pnl >= 10.0:
+                # 主升加速期：锁死绝不亏钱，紧跟 MA5 吃大肉
+                tier_def = max(cost_p * 1.01, ma5_val) if ma5_val > 0 else cost_p * 1.01
+                defense_tier_note = "主升加速(守MA5/保本+1%)"
+            elif cur_pnl >= 5.0:
+                # +5%~+10% 过渡期：允许成本附近缩量洗盘，不急于贴死 MA5
+                tier_def = max(cost_p * 0.985, ma10_val * 0.995) if ma10_val > 0 else cost_p * 0.985
+                defense_tier_note = "过渡防洗盘(守MA10/-1.5%)"
+            else:
+                # 初期持仓：守初始防守线（-4% / MA10）
+                tier_def = max(cost_p * 0.96, ma10_val * 0.995) if ma10_val > 0 else cost_p * 0.96
+                defense_tier_note = "初始防守(-4%/MA10)"
+            # 单调不降（但不超过现价 99%）
+            suggested_defense = round(min(max(dp, tier_def), now * 0.99), 2)
+
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        rt_sell_px = float(row.get("reverse_t_sell_price") or 0.0) if str(row.get("reverse_t_date") or "") == today_str else 0.0
+        is_20cm = sym.startswith(("300", "301", "688"))
+        not_limit_up = pct < (19.0 if is_20cm else 9.5)
+        rt_sell_trigger = (pos_status == "已有老仓(可卖)" and vs_avg >= 2.5 and not_limit_up and rt_sell_px <= 0)
+        rt_buyback_trigger = (
+            pos_status == "已有老仓(可卖)"
+            and rt_sell_px > 0
+            and now > 0
+            and now <= rt_sell_px * 0.980
+            and (dp <= 0 or now > dp * 1.005)
+        )
+
+        # 结合持仓状态 + V2.2 分批止盈/高偏离反T/缩量假破位/该弱不弱/尾盘模式 的快频触发逻辑
         alert_type = ""
         alert_text = ""
         buy_allowed = ai_act not in ("SELL_STOP", "SELL_PROFIT")
         if pos_status == "已有老仓(可卖)":
-            if now > 0 and dp > 0 and now <= dp:
+            if hard_floor_hit:
                 alert_type = "SELL_STOP"
-                alert_text = f"🔴 老仓触及动态防守卖出：现价 {now:.2f} ≤ 防守位 {dp:.2f}"
-                price_signal = "🔴 触发防守卖出"
+                alert_text = f"🔴 触及极端硬止损底线(-6.5%)：现价 {now:.2f}，立即风控离场"
+                price_signal = "🔴 触发极端硬止损"
+            elif rt_buyback_trigger:
+                drop_rt = (1.0 - now / rt_sell_px) * 100.0
+                alert_type = "REVERSE_T_BUYBACK"
+                alert_text = f"🟢 反T回落接回窗口：现价 {now:.2f} 较今日高抛价 {rt_sell_px:.2f} 已回落 {drop_rt:.2f}% 且守住防守位，可接回做T降本"
+                price_signal = f"🟢 反T接回(-{drop_rt:.1f}%)"
+            elif rt_sell_trigger:
+                alert_type = "REVERSE_T_SELL"
+                alert_text = f"⚡ 高偏离反T高抛(50%)：现价 {now:.2f} 偏离均价 {vs_avg:+.2f}%≥+2.5%，建议先卖 50%；若回落 ≥2.0% 守防守接回，不回落自动转第一批止盈"
+                price_signal = f"⚡ 高偏离反T高抛({vs_avg:+.1f}%)"
             elif now > 0 and tp > 0 and now >= tp:
-                alert_type = "SELL_PROFIT"
-                alert_text = f"🎯 老仓触及动态止盈卖出：现价 {now:.2f} ≥ 止盈位 {tp:.2f}"
-                price_signal = "🎯 触发止盈卖出"
+                alert_type = "SELL_PARTIAL"
+                alert_text = f"🎯 触及第一止盈位：现价 {now:.2f} ≥ {tp:.2f}，建议先分批落袋 50%，余仓按阶梯防守({suggested_defense:.2f})跟踪主升浪"
+                price_signal = "🎯 分批止盈50%(余仓跟踪)"
+            elif now > 0 and dp > 0 and now <= dp:
+                if is_eod_mode and not is_eod_window:
+                    price_signal = "⏳ 破防守(待14:45尾盘确认)"
+                elif is_shrinking_dip:
+                    price_signal = f"🟡 缩量微破防守(量比{vol_ratio_5d}x·宽容观察1天)"
+                else:
+                    alert_type = "SELL_STOP"
+                    alert_text = f"🔴 老仓确认破防守卖出：现价 {now:.2f} ≤ 防守位 {dp:.2f}（量比{vol_ratio_5d}x）"
+                    price_signal = "🔴 触发防守卖出"
             elif sec_anchor and sec_anchor["zb_cnt"] >= 2 and sec_anchor["zb_rate"] >= 45.0:
-                alert_type = "SECTOR_MELTDOWN"
-                alert_text = f"🔴 所属板块({sec_anchor['sector']})炸板熔断：炸板率 {sec_anchor['zb_rate']}%，老仓注意护利减仓"
-                price_signal = "🔴 板块炸板熔断"
-            elif ai_act == "DIP_BUY" and now > 0 and bp > 0 and (dp <= 0 or now > dp) and now <= bp * 1.005:
-                alert_type = "DIP_BUY_T"
-                alert_text = f"🟢 到达强支撑做T低吸位：现价 {now:.2f} 贴近低吸点 {bp:.2f}"
-                price_signal = "🟢 到达做T低吸点"
+                if is_rel_strong:
+                    price_signal = f"🔥 该弱不弱·逆势抗跌(超额{rs_vs_mkt:+.1f}%)"
+                else:
+                    alert_type = "SECTOR_MELTDOWN"
+                    alert_text = f"🔴 所属板块({sec_anchor['sector']})炸板熔断：炸板率 {sec_anchor['zb_rate']}%，老仓注意护利减仓"
+                    price_signal = "🔴 板块炸板熔断"
+            elif is_rel_strong:
+                price_signal = f"🔥 该弱不弱·逆势强(超额{rs_vs_mkt:+.1f}%)"
             elif vs_avg >= 0.3 and out_r >= 55:
                 price_signal = "📈 老仓站稳均价"
             elif vs_avg <= -0.8:
@@ -539,21 +692,27 @@ def list_watch_radar_live(
                 price_signal = "🟡 T+1破位(记次日纪律)"
             elif now > 0 and tp > 0 and now >= tp:
                 price_signal = "📈 T+1浮盈达标"
+            elif is_rel_strong:
+                price_signal = f"🔥 T+1该弱不弱(超额{rs_vs_mkt:+.1f}%)"
             elif vs_avg >= 0.3 and out_r >= 55:
                 price_signal = "📈 T+1站稳均价"
             else:
                 price_signal = "⚪ T+1锁仓观察"
         else:  # 空仓观察
-            if sec_anchor and sec_anchor["zb_cnt"] >= 2 and sec_anchor["zb_rate"] >= 45.0:
+            if sec_anchor and sec_anchor["zb_cnt"] >= 2 and sec_anchor["zb_rate"] >= 45.0 and not is_rel_strong:
                 price_signal = "🔴 板块炸板勿接飞刀"
-            elif buy_allowed and now > 0 and bp > 0 and (dp <= 0 or now > dp) and now <= bp * 1.005:
+            elif is_eod_mode and not is_eod_window:
+                price_signal = f"⏳ 尾盘决策标的(14:45前观察·超额{rs_vs_mkt:+.1f}%)"
+            elif buy_allowed and now > 0 and bp > 0 and (dp <= 0 or now > dp) and now <= bp * 1.008:
                 alert_type = "DIP_BUY_ZONE" if ai_act == "DIP_BUY" else "BUY_ZONE"
                 boost = f"（板块{sec_anchor['zt_cnt']}涨停共振）" if (sec_anchor and sec_anchor["zt_cnt"] >= 1 and sec_anchor["zb_rate"] < 35) else ""
-                tag = "强支撑低吸点" if ai_act == "DIP_BUY" else "动态推荐买点"
+                tag = "尾盘确认买点" if is_eod_mode else ("强支撑低吸点" if ai_act == "DIP_BUY" else "动态推荐买点")
                 alert_text = f"🟢 到达{tag}：现价 {now:.2f} 贴近买点 {bp:.2f}{boost}"
-                price_signal = "🟢 到达低吸买点" if ai_act == "DIP_BUY" else "🟢 到达买入点"
+                price_signal = f"🟢 到达{tag}"
             elif not buy_allowed:
                 price_signal = "⛔ 风控退潮禁买"
+            elif is_rel_strong:
+                price_signal = f"🔥 该弱不弱·尾盘重点看(超额{rs_vs_mkt:+.1f}%)"
             elif vs_avg >= 0.3 and out_r >= 55:
                 price_signal = "📈 站稳均价偏强"
             elif vs_avg <= -0.8:
@@ -570,18 +729,20 @@ def list_watch_radar_live(
                 ckey = (sym, alert_type)
                 if now_ts - _ALERT_COOLDOWN.get(ckey, 0.0) >= _ALERT_COOLDOWN_SEC:
                     _ALERT_COOLDOWN[ckey] = now_ts
-                    _send_macos_notification(f"my_quant 动态盯盘提醒 · {name}", alert_text)
+                    _send_desktop_notification(f"my_quant 动态盯盘提醒 · {name}", alert_text)
 
         live_cols.append({
             "代码": sym,
             "名称": name,
             "持仓状态": pos_status,
+            "决策模式": watch_mode,
             "参考成本": round(cost_p, 2) if cost_p > 0 else 0.0,
             "浮盈(%)": f"{pnl_pct:+.2f}%" if pnl_pct is not None else "-",
             "所属板块": ind_label,
             "板块涨停锚定": anchor_summary,
             "现价": round(now, 2),
             "涨跌(%)": pct,
+            "相对大盘RS(%)": rs_vs_mkt,
             "分时均价": round(avg, 2),
             "相对均价(%)": vs_avg,
             "日内分时形态": intraday_summary,
@@ -591,6 +752,8 @@ def list_watch_radar_live(
             "成交额(亿)": round(amt_yi, 2),
             "AI动态买点": bp,
             "AI动态防守": dp,
+            "建议阶梯防守": f"{suggested_defense:.2f} ({defense_tier_note})" if pos_status != "空仓观察" and suggested_defense > 0 else "-",
+            "今日反T高抛价": round(rt_sell_px, 2) if rt_sell_px > 0 else 0.0,
             "AI动态止盈": tp,
             "AI最新判定": ACTION_BADGE.get(ai_act, ai_act),
             "盘口触发": price_signal,
@@ -636,8 +799,8 @@ def run_ai_dynamic_watch_cycle(
     mkt_ctx_clean = {k: v for k, v in mkt_ctx.items() if not k.startswith("_")}
     stocks_packet = live_df[
         [
-            "代码", "名称", "持仓状态", "参考成本", "浮盈(%)", "所属板块", "板块涨停锚定",
-            "现价", "涨跌(%)", "分时均价", "相对均价(%)", "日内分时形态", "均线与压力支撑",
+            "代码", "名称", "持仓状态", "决策模式", "参考成本", "浮盈(%)", "所属板块", "板块涨停锚定",
+            "现价", "涨跌(%)", "相对大盘RS(%)", "分时均价", "相对均价(%)", "日内分时形态", "均线与压力支撑",
             "日内高/低", "外盘(%)", "成交额(亿)",
             "AI动态买点", "AI动态防守", "AI动态止盈",
         ]
@@ -650,29 +813,37 @@ def run_ai_dynamic_watch_cycle(
     }
 
     sys_prompt = (
-        "你是严格的 A 股短线量化动态风控与盯盘 AI。你会收到五维实时立体盘面 JSON：\n"
+        "你是严格的 A 股短线量化动态风控与盯盘 AI（V2.2 完整版）。你会收到五维实时立体盘面 JSON：\n"
         "1) 大盘指数锚点；2) 12大板块ETF强弱；3) 短线情绪与【各板块实时涨停梯队/炸板率/龙头封板状态】(sector_zt_anchors)；"
-        "4) 个股【日内分时形态】；5) 个股【均线(MA5/10/20/60)与短期压力位/支撑位】以及【持仓状态(空仓观察/已有老仓(可卖)/今日新仓(T+1))】。\n\n"
-        "你必须严格按【持仓状态 + 强支撑低吸 vs 破位禁买】纪律输出决策：\n"
-        "1. **分持仓状态判定**：\n"
-        "   - 若为【空仓观察】：严禁输出 SELL_STOP/SELL_PROFIT，只输出 BUY（强势共振买点）/ DIP_BUY（强支撑低吸点）/ WAIT（观望不接飞刀）；\n"
-        "   - 若为【已有老仓(可卖)】：冲高回落破均价或板块炸板熔断时及时上移 defense_price 护利或输出 SELL_PROFIT/SELL_STOP；若已经充分调整且环境良好、回踩强支撑缩量企稳，可输出 DIP_BUY（做T低吸接回点）；\n"
-        "   - 若为【今日新仓(T+1)】：今日无法卖出，输出 HOLD 或 WAIT 并更新明日防守/止盈纪律。\n"
-        "2. **区分【低吸机会 DIP_BUY】与【破位退潮不接飞刀】**：\n"
-        "   - 只有当个股【经过充分调整(20日非高位暴涨) + 大盘/板块环境良好无崩盘 + 回踩关键支撑位(MA10/MA20/MA60/昨低/5日低)且分时非放量急跌】时，才在下跌过程给出 DIP_BUY 与贴近强支撑的 buy_price（及窄止损 defense_price）；\n"
-        "   - 若大盘跌停潮冰点或板块炸板率≥45%或高位放量破位，严禁给低吸，老仓给 SELL_STOP/SELL_PROFIT，空仓给 WAIT。\n"
-        "3. **止盈/防守锚定**：target_price 必须贴合真实压力位（MA/昨高/5日高/20日高），defense_price 必须贴合真实支撑位。\n\n"
+        "4) 个股【日内分时形态】与【相对大盘RS(%)】；5) 个股【均线(MA5/10/20/60)与短期压力位/支撑位】以及【持仓状态 / 决策模式(盘中实时 vs 尾盘确认14:45)】。\n\n"
+        "你必须严格按以下 V2.2 六条铁律输出决策：\n"
+        "1. **阶梯式移动防守线（只升不降，但主升前别太早贴死 MA5）**：\n"
+        "   - 浮盈 < +5%：守初始防守线（成本-4% / MA10）；\n"
+        "   - 浮盈 +5% ~ +10%（未走主升加速）：余仓防守抬至微亏容忍线（成本-1.5% / MA10），避免缩量洗盘误杀；\n"
+        "   - 浮盈 ≥ +10%（进入主升加速）：防守线立刻抬升至 max(成本+1%, MA5)，锁死不亏钱并沿 MA5 吃满主升；盘中浮亏击穿 -6.5% 无条件硬止损。\n"
+        "2. **高偏离反T + 分批止盈（只做反T、严禁正T接飞刀）**：\n"
+        "   - 老仓盘中急拉偏离分时均价 ≥ +2.5%（且未封死涨停）时，优先输出 `REVERSE_T_SELL`（先高抛 50% 锁利；若回落 ≥2.0% 且守住防守线再提示 `REVERSE_T_BUYBACK` 接回，不回落自动转第一批止盈）；\n"
+        "   - 涨停封死绝不乱卖；高位爆天量炸板或破 MA5 才输出 `SELL_PROFIT` 清仓；严禁对老仓推荐盘中下跌抄底正T。\n"
+        "3. **结合量能区分【缩量假破位洗盘】vs【放量真破位】**：\n"
+        "   - 老仓轻微刺破防守位但量比偏缩（额比5日 < 0.8x）且未破硬止损底线(-6.5%)时，判定为疑似缩量洗盘，输出 `HOLD` 宽容观察 1 天并等 14:45 尾盘确认；\n"
+        "   - 放量破位（额比5日 ≥ 1.1x）或次日仍收不回时，果断输出 `SELL_STOP`。\n"
+        "4. **「该弱不弱视为强」相对强度豁免**：\n"
+        "   - 大盘大跌或所属板块炸板分歧时，核对个股【相对大盘RS(%)】：逆势翻红或超额 ≥ +1.5% 且无放量出货，老仓输出 `HOLD_STRONG` 继续观察。\n"
+        "5. **尊重【尾盘确认模式(14:45)】标的**：\n"
+        "   - 标记为 `尾盘确认模式(14:45)` 的标的，盘中未触极端硬止损(-6.5%)或反T/止盈时，以 `HOLD / WAIT` 为主并提示留待 14:45 决定。\n"
+        "6. **分持仓状态严格隔离**：\n"
+        "   - 【空仓观察】严禁输出 SELL_*/REVERSE_T_*，只输出 BUY / DIP_BUY / WAIT；【今日新仓(T+1)】仅输出 HOLD / HOLD_STRONG / WAIT。\n\n"
         "你必须**只输出一个合法 JSON 对象**（不要输出多余解释），格式严格如下：\n"
         "{\n"
         '  "market_summary": "一句话概括当前大盘、主线涨停板块梯队与炸板格局（引用真实数据）",\n'
         '  "decisions": [\n'
         "    {\n"
         '      "symbol": "002222.SZ",\n'
-        '      "action": "BUY | DIP_BUY | SELL_PROFIT | SELL_STOP | HOLD | WAIT",\n'
+        '      "action": "BUY | DIP_BUY | REVERSE_T_SELL | REVERSE_T_BUYBACK | SELL_PARTIAL | SELL_PROFIT | SELL_STOP | HOLD_STRONG | HOLD | WAIT",\n'
         '      "buy_price": 53.20,\n'
         '      "defense_price": 52.36,\n'
         '      "target_price": 55.80,\n'
-        '      "reason": "结合持仓状态、大盘板块涨停/炸板、分时形态与均线支撑压力的简短客观理由（不超过55字）"\n'
+        '      "reason": "结合阶梯防守、反T偏离、量比真假破位与均线支撑压力的简短客观理由（不超过60字）"\n'
         "    }\n"
         "  ]\n"
         "}"
@@ -736,7 +907,7 @@ def run_ai_dynamic_watch_cycle(
             pos_st = str(old.get("持仓状态") or "空仓观察")
             should_alert = (
                 act in ("BUY", "DIP_BUY")
-                or (act in ("SELL_PROFIT", "SELL_STOP") and pos_st == "已有老仓(可卖)")
+                or (act in ("REVERSE_T_SELL", "REVERSE_T_BUYBACK", "SELL_PARTIAL", "SELL_PROFIT", "SELL_STOP") and pos_st == "已有老仓(可卖)")
             )
             if should_alert:
                 msg = f"{old['名称']}({sym}) [{pos_st}] {ACTION_BADGE[act]} — {reason}"
@@ -745,7 +916,7 @@ def run_ai_dynamic_watch_cycle(
                     ckey = (sym, f"AI_{act}")
                     if now_ts - _ALERT_COOLDOWN.get(ckey, 0.0) >= _ALERT_COOLDOWN_SEC:
                         _ALERT_COOLDOWN[ckey] = now_ts
-                        _send_macos_notification(f"AI 动态盯盘信号 · {old['名称']}", f"{ACTION_BADGE[act]}：{reason}")
+                        _send_desktop_notification(f"AI 动态盯盘信号 · {old['名称']}", f"{ACTION_BADGE[act]}：{reason}")
 
     audit = verify_numeric_fidelity(raw_reply, packet)
     return {

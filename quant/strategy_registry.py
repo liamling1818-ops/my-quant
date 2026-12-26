@@ -73,6 +73,41 @@ DEFAULT_STRATEGIES: list[dict[str, Any]] = [
         },
         "backtest_summary": "盘口吸筹指纹：识别主力压盘吃货方向，适合尾盘潜伏博弈次日轮动",
     },
+    {
+        "strategy_id": "monster_rebound_v1",
+        "name": "轨道B·妖股断板首阴弱转强 v1",
+        "family": "monster_rebound",
+        "description": "双轨分流专项轨(年化波动>80%·主板10cm)：近5日≥2涨停 + T-2涨停 + T-1断板首阴洗盘(-8%~-0.5%非跌停)且守MA5 + 今日09:25竞价弱转强高开(+1%~+5%)；严格半仓、T+1超短兑现、不补仓。",
+        "params": {
+            "min_amt_yi": 3.0,
+            "vol_min": 80.0,
+            "vol_max": 300.0,
+            "prev_ret_min": -8.0,
+            "prev_ret_max": -0.5,
+            "open_pct_min": 1.0,
+            "open_pct_max": 5.0,
+            "pct_min": 0.5,
+            "pct_max": 7.5,
+            "max_price": 80.0,
+        },
+        "backtest_summary": "2024-2026三年全A验证(177笔)：年年正收益(24年+1.60%/25年+0.61%/26年+1.23%)，T+1笔均+1.10%，近5月24笔胜率62.5%、最大回撤仅-¥865",
+    },
+    {
+        "strategy_id": "wave3_pullback_v1",
+        "name": "双放量·二次缩量回踩(三浪蓄势) v1",
+        "family": "wave3_pullback",
+        "description": "近22日经历两次放量进攻试盘(涨幅≥4.5%且量能≥20日均1.4x)且底部抬高，当前缩量回踩(量比≤0.80，原生支持当天缩量小绿盘 -3.5%~+2.5%)守住MA10与多头框架；适合尾盘/次日低吸博弈第三次主升浪，配合分批止盈与高偏离反T落袋。",
+        "params": {
+            "min_amt_yi": 2.0,
+            "vol_min": 25.0,
+            "vol_max": 75.0,
+            "pct_min": -3.5,
+            "pct_max": 2.5,
+            "vol_ratio_max": 0.80,
+            "vs_vwap_min": -1.5,
+        },
+        "backtest_summary": "2024-2026三年全A验证：全面优于二次放量当日追高，强趋势区5日平均最大冲高+6.32%、43.9%冲高≥5%，支持缩量绿盘低吸并配合分批止盈/反T锁利",
+    },
 ]
 
 
@@ -100,21 +135,35 @@ def init_strategy_tables() -> None:
             );
             """
         )
-        cnt = con.execute("SELECT COUNT(*) FROM published_strategies").fetchone()[0]
-        if cnt == 0:
-            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            for st in DEFAULT_STRATEGIES:
-                con.execute(
-                    """
-                    INSERT INTO published_strategies
-                        (strategy_id, name, family, description, params_json, backtest_summary, enabled, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, 1, ?)
-                    """,
-                    (
-                        st["strategy_id"], st["name"], st["family"], st["description"],
-                        json.dumps(st["params"], ensure_ascii=False), st["backtest_summary"], now_str,
-                    ),
-                )
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        for st in DEFAULT_STRATEGIES:
+            con.execute(
+                """
+                INSERT OR IGNORE INTO published_strategies
+                    (strategy_id, name, family, description, params_json, backtest_summary, enabled, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+                """,
+                (
+                    st["strategy_id"], st["name"], st["family"], st["description"],
+                    json.dumps(st["params"], ensure_ascii=False), st["backtest_summary"], now_str,
+                ),
+            )
+        # 若 wave3_pullback_v1 仍为旧版默认参数(-3.2 / -0.5)，平滑升级为支持缩量绿盘的(-3.5 / -1.5)
+        w3_row = con.execute(
+            "SELECT params_json FROM published_strategies WHERE strategy_id = 'wave3_pullback_v1'"
+        ).fetchone()
+        if w3_row:
+            try:
+                old_p = json.loads(w3_row["params_json"])
+                if old_p.get("pct_min") == -3.2 and old_p.get("vs_vwap_min") == -0.5:
+                    old_p["pct_min"] = -3.5
+                    old_p["vs_vwap_min"] = -1.5
+                    con.execute(
+                        "UPDATE published_strategies SET params_json = ?, updated_at = ? WHERE strategy_id = 'wave3_pullback_v1'",
+                        (json.dumps(old_p, ensure_ascii=False), now_str),
+                    )
+            except Exception:
+                pass
 
 
 def list_published_strategies(only_enabled: bool = False) -> list[dict[str, Any]]:
@@ -180,9 +229,9 @@ def run_10yr_fast_backtest(
 
     con = duckdb.connect()
     con.execute("SET threads TO 8;")
-    inst_glob = str(lake / "staging/instruments/**/*.parquet")
-    bars_glob = str(lake / "staging/daily_bars/**/*.parquet")
-    adj_glob = str(lake / "meta/adj_factors_cache/*.parquet")
+    inst_glob = (lake / "staging/instruments/**/*.parquet").as_posix()
+    bars_glob = (lake / "staging/daily_bars/**/*.parquet").as_posix()
+    adj_glob = (lake / "meta/adj_factors_cache/*.parquet").as_posix()
 
     start_date = f"{int(start_year)}-01-01"
     sql = f"""
@@ -356,8 +405,8 @@ def run_published_strategy_screener(
         return {"ok": False, "error": "本地数据湖未就绪", "df": pd.DataFrame()}
 
     con = duckdb.connect()
-    inst_glob = str(lake / "staging/instruments/**/*.parquet")
-    bars_glob = str(lake / "staging/daily_bars/**/*.parquet")
+    inst_glob = (lake / "staging/instruments/**/*.parquet").as_posix()
+    bars_glob = (lake / "staging/daily_bars/**/*.parquet").as_posix()
 
     inst_df = con.execute(
         f"SELECT symbol, MAX(name) AS name FROM read_parquet('{inst_glob}', hive_partitioning=true) GROUP BY symbol"
@@ -370,24 +419,28 @@ def run_published_strategy_screener(
     name_map = dict(zip(inst_df["symbol"], inst_df["name"]))
 
     bars = con.execute(
-        f"SELECT symbol, trade_date, high, low, close, amount FROM read_parquet('{bars_glob}', hive_partitioning=true) "
-        f"WHERE trade_date >= CURRENT_DATE - INTERVAL 100 DAY ORDER BY symbol, trade_date"
+        f"SELECT symbol, trade_date, open, high, low, close, amount FROM read_parquet('{bars_glob}', hive_partitioning=true) "
+        f"WHERE trade_date >= CURRENT_DATE - INTERVAL 100 DAY AND trade_date < CURRENT_DATE ORDER BY symbol, trade_date"
     ).df()
-    bars = bars[bars["symbol"].isin(valid_syms)].copy()
+    bars = bars[bars["symbol"].isin(valid_syms)].drop_duplicates(subset=["symbol", "trade_date"], keep="last").copy()
 
     min_amt_yi = float(params.get("min_amt_yi", 2.0))
     vol_min = float(params.get("vol_min", 22.0))
     vol_max = float(params.get("vol_max", 62.0))
+    max_price = float(params.get("max_price", 120.0))
 
     records = []
     for sym, g in bars.groupby("symbol", sort=False):
         if len(g) < 35:
             continue
+        if family == "monster_rebound" and sym.startswith(("300", "301", "688")):
+            continue
+        o = g["open"].values.astype(float)
         c = g["close"].values.astype(float)
         h = g["high"].values.astype(float)
         l = g["low"].values.astype(float)
         a = g["amount"].values.astype(float)
-        if c[-1] < 4.0 or c[-1] > 120.0:
+        if c[-1] < 4.0 or c[-1] > max_price:
             continue
         avg_amt5_yi = float(np.mean(a[-5:]) / 1e8)
         if avg_amt5_yi < min_amt_yi:
@@ -396,32 +449,90 @@ def run_published_strategy_screener(
         if ann_vol20 < vol_min or ann_vol20 > vol_max:
             continue
         ma5 = float(np.mean(c[-5:]))
+        ma10 = float(np.mean(c[-10:]))
         ma20 = float(np.mean(c[-20:]))
         ma60 = float(np.mean(c[-60:])) if len(c) >= 60 else float(np.mean(c))
         std20 = float(np.std(c[-20:], ddof=1))
         boll_dn = ma20 - 2.0 * std20
         hi60, lo60 = (float(np.max(h[-60:])), float(np.min(l[-60:]))) if len(h) >= 60 else (float(np.max(h)), float(np.min(l)))
         pos60 = (c[-1] - lo60) / (hi60 - lo60) * 100.0 if hi60 > lo60 else 50.0
+        ret20_pct = (c[-1] / c[-21] - 1.0) * 100.0 if len(c) >= 21 and c[-21] > 0 else 0.0
         diffs = np.diff(c[-20:])
         avg_g = float(pd.Series(np.where(diffs > 0, diffs, 0.0)).ewm(alpha=1 / 6, adjust=False).mean().iloc[-1])
         avg_l = float(pd.Series(np.where(diffs < 0, -diffs, 0.0)).ewm(alpha=1 / 6, adjust=False).mean().iloc[-1])
         rsi6_base = 100.0 - 100.0 / (1.0 + avg_g / avg_l) if avg_l > 0 else 100.0
+
+        # 妖股轨道B所需 T-1 断板首阴特征（严格仅用历史收盘）
+        prev_ret = (c[-1] / c[-2] - 1.0) * 100.0 if len(c) >= 2 and c[-2] > 0 else 0.0
+        zt_flags = [
+            (c[k - 1] > 0 and c[k] >= round(c[k - 1] * 1.10, 2) - 0.005)
+            for k in range(len(c) - 5, len(c))
+        ]
+        zt_5d = sum(zt_flags)
+        prev_is_zt = bool(zt_flags[-1])
+        prev2_is_zt = bool(zt_flags[-2])
+
+        # 双进攻·二次缩量回踩(三浪蓄势)特征（严格仅用历史收盘；缩量涨停板同样计入有效进攻波）
+        avg_amt20 = float(np.mean(a[-21:-1])) if len(a) >= 21 else float(np.mean(a))
+        zt_mult_s = 1.20 if sym.startswith(("300", "301", "688")) else 1.10
+        atk_w1 = 0
+        atk_w2 = 0
+        if len(c) >= 24 and avg_amt20 > 0:
+            for k in range(len(c) - 22, len(c) - 7):
+                if c[k - 1] > 0:
+                    is_zt_k = c[k] >= round(c[k - 1] * zt_mult_s, 2) - 0.005
+                    is_vol_atk = (c[k] / c[k - 1] - 1.0) * 100.0 >= 4.5 and c[k] > o[k] and a[k] >= avg_amt20 * 1.4
+                    if is_zt_k or is_vol_atk:
+                        atk_w1 += 1
+            for k in range(len(c) - 6, len(c) - 1):
+                if c[k - 1] > 0:
+                    is_zt_k = c[k] >= round(c[k - 1] * zt_mult_s, 2) - 0.005
+                    is_vol_atk = (c[k] / c[k - 1] - 1.0) * 100.0 >= 4.5 and c[k] > o[k] and a[k] >= avg_amt20 * 1.4
+                    if is_zt_k or is_vol_atk:
+                        atk_w2 += 1
+        low_w1 = float(np.min(l[-18:-6])) if len(l) >= 18 else float(np.min(l))
+        low_w2 = float(np.min(l[-3:]))
+        higher_low = bool(low_w2 >= low_w1 * 1.01)
+        prev_vol_r5 = float(a[-1] / np.mean(a[-6:-1])) if len(a) >= 6 and np.mean(a[-6:-1]) > 0 else 1.0
+
         records.append({
             "symbol": sym, "name": name_map.get(sym, ""), "last_close": c[-1],
             "avg_amt5_yi": avg_amt5_yi, "ann_vol20": ann_vol20,
-            "ma5": ma5, "ma20": ma20, "ma60": ma60, "boll_dn": boll_dn,
-            "pos60": pos60, "rsi6_base": rsi6_base, "avg_g": avg_g, "avg_l": avg_l,
+            "ma5": ma5, "ma10": ma10, "ma20": ma20, "ma60": ma60, "boll_dn": boll_dn,
+            "pos60": pos60, "ret20_pct": ret20_pct, "rsi6_base": rsi6_base, "avg_g": avg_g, "avg_l": avg_l,
+            "prev_ret": prev_ret, "zt_5d": zt_5d, "prev_is_zt": prev_is_zt, "prev2_is_zt": prev2_is_zt,
+            "atk_w1": atk_w1, "atk_w2": atk_w2, "higher_low": higher_low, "prev_vol_r5": prev_vol_r5,
         })
 
     base = pd.DataFrame(records)
     if base.empty:
         return {"ok": True, "strategy": st, "df": pd.DataFrame()}
 
-    # 按策略族初筛最多 160 只送入 tdxAIDATA 实时盘口打分（省积分、3秒出结果）
+    # 按策略族初筛最多 160 只送入实时盘口打分（省积分、3秒出结果）
     if family == "oversold":
         pre = base[(base["rsi6_base"] < 32) | (base["last_close"] <= base["boll_dn"] * 1.04)].sort_values("rsi6_base").head(140)
     elif family == "trend_pullback":
         pre = base[(base["ma20"] > base["ma60"]) & (base["last_close"] >= base["ma20"] * 0.97) & (base["pos60"] <= float(params.get("pos60_max", 82.0)))].sort_values("avg_amt5_yi", ascending=False).head(140)
+    elif family == "wave3_pullback":
+        pre = base[
+            (base["atk_w1"] >= 1)
+            & (base["atk_w2"] >= 1)
+            & (base["higher_low"])
+            & (base["last_close"] >= base["ma10"] * 0.985)
+            & (base["ma20"] >= base["ma60"] * 0.98)
+            & (base["ret20_pct"] <= 28.0)
+        ].sort_values(["pos60", "avg_amt5_yi"], ascending=[False, False]).head(120)
+    elif family == "monster_rebound":
+        pr_min = float(params.get("prev_ret_min", -8.0))
+        pr_max = float(params.get("prev_ret_max", -0.5))
+        pre = base[
+            (base["zt_5d"] >= 2)
+            & (~base["prev_is_zt"])
+            & (base["prev2_is_zt"])
+            & (base["prev_ret"] >= pr_min)
+            & (base["prev_ret"] <= pr_max)
+            & (base["last_close"] >= base["ma5"] * 0.995)
+        ].sort_values("avg_amt5_yi", ascending=False).head(80)
     else:
         pre = base[base["pos60"] <= float(params.get("pos60_max", 58.0))].sort_values("avg_amt5_yi", ascending=False).head(160)
 
@@ -432,6 +543,7 @@ def run_published_strategy_screener(
         snaps = fetcher.get_realtime_snapshots(syms[i:i + 80])
         for sym in syms[i:i + 80]:
             s = snaps.get(sym, {})
+            opn = float(s.get("Open", 0) or 0)
             now = float(s.get("Now", 0) or 0)
             pre_c = float(s.get("LastClose", 0) or 0)
             hi = float(s.get("Max", 0) or 0)
@@ -442,12 +554,13 @@ def run_published_strategy_screener(
             in_v = float(s.get("Inside", 0) or 0)
             if now <= 0 or pre_c <= 0:
                 continue
+            open_pct = round((opn / pre_c - 1) * 100, 2) if opn > 0 else round((now / pre_c - 1) * 100, 2)
             live_rows.append({
-                "symbol": sym, "现价": round(now, 2), "涨跌(%)": round((now / pre_c - 1) * 100, 2),
+                "symbol": sym, "现价": round(now, 2), "开盘(%)": open_pct, "涨跌(%)": round((now / pre_c - 1) * 100, 2),
                 "分时均价": round(avg, 2), "相对均价(%)": round((now / avg - 1) * 100, 2) if avg > 0 else 0.0,
                 "成交额(亿)": round(amt_yi, 2), "外盘(%)": round(out_v / (out_v + in_v) * 100, 1) if (out_v + in_v) > 0 else 50.0,
                 "建议防守位": round(lo * 0.995, 2) if lo > 0 else round(now * 0.96, 2),
-                "建议止盈位": round(now * 1.05, 2),
+                "建议止盈位": round(now * 1.08, 2) if family == "monster_rebound" else round(now * 1.05, 2),
             })
 
     m = pre.merge(pd.DataFrame(live_rows), on="symbol", how="inner")
@@ -477,15 +590,63 @@ def run_published_strategy_screener(
             (filt["相对均价(%)"] >= float(params.get("vs_vwap_min", 0.0))) &
             (filt["现价"] >= filt["ma20"] * 0.98)
         ].sort_values(["外盘(%)", "相对均价(%)"], ascending=[False, False])
+    elif family == "wave3_pullback":
+        filt["实时量比5日"] = np.where(filt["avg_amt5_yi"] > 0, np.round(filt["成交额(亿)"] / filt["avg_amt5_yi"], 2), 1.0)
+        filt = filt[
+            (filt["现价"] >= filt["ma10"] * 0.985) &
+            (filt["实时量比5日"] <= float(params.get("vol_ratio_max", 0.80))) &
+            (filt["相对均价(%)"] >= float(params.get("vs_vwap_min", -1.5)))
+        ].sort_values(["pos60", "外盘(%)"], ascending=[False, False])
+    elif family == "monster_rebound":
+        op_min = float(params.get("open_pct_min", 1.0))
+        op_max = float(params.get("open_pct_max", 5.0))
+        filt = filt[
+            (filt["开盘(%)"] >= op_min) &
+            (filt["开盘(%)"] <= op_max)
+        ].sort_values(["avg_amt5_yi", "外盘(%)"], ascending=[False, False])
     else:
         filt = filt[
             (filt["相对均价(%)"] >= float(params.get("vs_vwap_min", 0.2))) &
             (filt["外盘(%)"] >= float(params.get("out_ratio_min", 53.0)))
         ].sort_values(["外盘(%)", "相对均价(%)"], ascending=[False, False])
 
+    # 为每只入选标的自动生成客观「选股理由」（全量可追溯真实数据）
+    def _build_reason(r: pd.Series) -> str:
+        if family == "oversold":
+            return (
+                f"冰点超跌：RSI6={r['RSI6']:.1f}≤20，距布林下轨{r['相对布林下轨(%)']:+.1f}%，"
+                f"5日均额{r['avg_amt5_yi']:.1f}亿，波动{r['波动率(%)']:.0f}%，博弈超跌反抽"
+            )
+        if family == "trend_pullback":
+            return (
+                f"多头回踩：MA20({r['ma20']:.2f})>MA60({r['ma60']:.2f})，回踩均线后站稳分时均价({r['相对均价(%)']:+.2f}%)，"
+                f"外盘{r['外盘(%)']:.1f}%，60日位{r['60日位置(%)']:.0f}%"
+            )
+        if family == "wave3_pullback":
+            vr = float(r.get("实时量比5日", r.get("prev_vol_r5", 0.7)))
+            return (
+                f"双放量三浪蓄势：22日内两波放量进攻({int(r['atk_w1'])}+{int(r['atk_w2'])}次)且底抬高，"
+                f"当前缩量回踩(量比{vr:.2f}x)守MA10({r['ma10']:.2f})，60日位{r['60日位置(%)']:.0f}%，博弈三浪主升"
+            )
+        if family == "monster_rebound":
+            return (
+                f"轨道B妖股弱转强：5日{int(r['zt_5d'])}板+T-2涨停+T-1断板首阴({r['prev_ret']:+.1f}%)守MA5({r['ma5']:.2f})，"
+                f"今日竞价高开{r['开盘(%)']:+.1f}%，5日均额{r['avg_amt5_yi']:.1f}亿（限半仓T+1超短）"
+            )
+        return (
+            f"低位暗线吸筹：60日位{r['60日位置(%)']:.0f}%，涨幅克制({r['涨跌(%)']:+.1f}%)，"
+            f"外盘{r['外盘(%)']:.1f}%且站稳均价({r['相对均价(%)']:+.2f}%)，5日均额{r['avg_amt5_yi']:.1f}亿"
+        )
+
+    filt = filt.copy()
+    if not filt.empty:
+        filt["选股理由"] = filt.apply(_build_reason, axis=1)
+    else:
+        filt["选股理由"] = pd.Series(dtype=str)
+
     cols = [
         "symbol", "name", "现价", "涨跌(%)", "分时均价", "相对均价(%)",
-        "成交额(亿)", "外盘(%)", "RSI6", "60日位置(%)", "波动率(%)", "建议防守位", "建议止盈位",
+        "成交额(亿)", "外盘(%)", "RSI6", "60日位置(%)", "波动率(%)", "建议防守位", "建议止盈位", "选股理由",
     ]
     out_df = filt.head(int(top_n))[cols].reset_index(drop=True)
     if apply_risk_shield and not out_df.empty:

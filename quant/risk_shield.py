@@ -118,7 +118,7 @@ def scan_risk_shield(
                 level = "warn"
             score -= 15
         if ann_vol20 is not None and ann_vol20 > 80.0:
-            flags.append(f"🟡 极端高波动(年化{ann_vol20:.0f}%)")
+            flags.append(f"🟡 高波妖股轨(年化{ann_vol20:.0f}%·趋势轨禁买/仅限轨道B首阴弱转强半仓)")
             if level == "pass":
                 level = "warn"
             score -= 10

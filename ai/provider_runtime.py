@@ -21,6 +21,7 @@ from dataclasses import dataclass, asdict
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
@@ -89,12 +90,49 @@ API_TEMPLATES: dict[str, dict[str, str]] = {
     },
 }
 
-EXTRA_BIN_DIRS = [
-    str(Path.home() / ".local" / "bin"),
-    "/opt/homebrew/bin",
-    "/usr/local/bin",
-    "/usr/bin",
-]
+def _build_extra_bin_dirs() -> list[str]:
+    dirs = [str(Path.home() / ".local" / "bin")]
+    if platform.system() == "Windows":
+        appdata = os.environ.get("APPDATA", "")
+        localappdata = os.environ.get("LOCALAPPDATA", "")
+        userprofile = os.environ.get("USERPROFILE", "")
+        dirs.extend([
+            os.path.join(appdata, "npm") if appdata else "",
+            os.path.join(localappdata, "Programs", "Antigravity", "bin") if localappdata else "",
+            os.path.join(localappdata, "Programs", "Antigravity", "resources", "bin") if localappdata else "",
+            os.path.join(localappdata, "Programs", "Antigravity") if localappdata else "",
+            os.path.join(userprofile, ".cargo", "bin") if userprofile else "",
+            os.path.join(userprofile, "scoop", "shims") if userprofile else "",
+        ])
+    else:
+        dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"])
+    return [d for d in dirs if d]
+
+
+EXTRA_BIN_DIRS = _build_extra_bin_dirs()
+
+
+def _run_cli_subprocess(
+    cmd: list[str],
+    *,
+    env: dict[str, str],
+    timeout: int,
+    input_text: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """跨平台安全调用本地 CLI：强制 UTF-8 解码，Windows 下禁止弹出黑框并兼容 .cmd/.bat."""
+    kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout,
+        "env": env,
+    }
+    if input_text is not None:
+        kwargs["input"] = input_text
+    if platform.system() == "Windows":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return subprocess.run(cmd, **kwargs)
 
 
 @dataclass
@@ -143,7 +181,7 @@ def probe_local_agent(provider: str) -> LocalAgentStatus:
     env = _cli_env()
     version = None
     try:
-        v = subprocess.run([bin_path, "--version"], capture_output=True, text=True, timeout=8, env=env)
+        v = _run_cli_subprocess([bin_path, "--version"], timeout=8, env=env)
         m = re.search(r"(\d+\.\d+\.\d+)", (v.stdout or "") + (v.stderr or ""))
         if m:
             version = m.group(1)
@@ -153,7 +191,7 @@ def probe_local_agent(provider: str) -> LocalAgentStatus:
     # Antigravity 专用快速登录探测（agy models）
     if provider == "cli-antigravity":
         try:
-            r = subprocess.run([bin_path, "models"], capture_output=True, text=True, timeout=12, env=env)
+            r = _run_cli_subprocess([bin_path, "models"], timeout=12, env=env)
             out = (r.stdout or "") + "\n" + (r.stderr or "")
             if r.returncode == 0 and out.strip() and not re.search(r"not logged in|authentication required", out, re.I):
                 return LocalAgentStatus(
@@ -170,7 +208,7 @@ def probe_local_agent(provider: str) -> LocalAgentStatus:
     # Codex 登录探测
     if provider == "cli-codex":
         try:
-            r = subprocess.run([bin_path, "login", "status"], capture_output=True, text=True, timeout=8, env=env)
+            r = _run_cli_subprocess([bin_path, "login", "status"], timeout=8, env=env)
             out = (r.stdout or "") + "\n" + (r.stderr or "")
             if r.returncode == 0 and "Logged in" in out:
                 return LocalAgentStatus(provider, meta["name"], True, True, True, version, "ready", "Codex CLI 已登录")
@@ -238,7 +276,7 @@ def _run_cli_prompt(provider: str, system_prompt: str, user_prompt: str, timeout
             "--dangerously-skip-permissions",
             "-p", combined,
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec, env=env)
+        proc = _run_cli_subprocess(cmd, timeout=timeout_sec, env=env)
         if proc.returncode != 0:
             raise RuntimeError(f"Antigravity 调用失败 (code={proc.returncode}): {(proc.stderr or proc.stdout)[:200]}")
         raw = (proc.stdout or "").strip()
@@ -253,7 +291,7 @@ def _run_cli_prompt(provider: str, system_prompt: str, user_prompt: str, timeout
 
     if provider == "cli-claude":
         cmd = [bin_path, "-p", "--output-format", "json", "--system-prompt", system_prompt, user_prompt]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec, env=env)
+        proc = _run_cli_subprocess(cmd, timeout=timeout_sec, env=env)
         if proc.returncode != 0:
             raise RuntimeError(f"Claude Code 调用失败: {(proc.stderr or proc.stdout)[:200]}")
         obj = json.loads((proc.stdout or "{}").strip())
@@ -261,14 +299,14 @@ def _run_cli_prompt(provider: str, system_prompt: str, user_prompt: str, timeout
 
     if provider == "cli-codex":
         cmd = [bin_path, "exec", "-", "--ephemeral"]
-        proc = subprocess.run(cmd, input=combined, capture_output=True, text=True, timeout=timeout_sec, env=env)
+        proc = _run_cli_subprocess(cmd, input_text=combined, timeout=timeout_sec, env=env)
         if proc.returncode != 0:
             raise RuntimeError(f"Codex 调用失败: {(proc.stderr or proc.stdout)[:200]}")
         return (proc.stdout or "").strip()
 
     # codebuddy
     cmd = [bin_path, "-p", combined]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec, env=env)
+    proc = _run_cli_subprocess(cmd, timeout=timeout_sec, env=env)
     if proc.returncode != 0:
         raise RuntimeError(f"CodeBuddy 调用失败: {(proc.stderr or proc.stdout)[:200]}")
     return (proc.stdout or "").strip()

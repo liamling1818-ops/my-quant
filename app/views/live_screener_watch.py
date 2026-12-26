@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import platform
 import time
+import pandas as pd
 import streamlit as st
 
+from monitor.sector_clock import (
+    compute_dynamic_sector_clock,
+    run_three_scenarios_scanner,
+)
 from monitor.watchlist_bus import (
     POSITION_STATUS_OPTIONS,
+    WATCH_MODE_OPTIONS,
     clear_watch_radar,
     list_watch_radar_live,
     push_to_watch_radar,
+    record_reverse_t_sell,
     remove_from_watch_radar,
     run_ai_dynamic_watch_cycle,
     send_test_desktop_notification,
@@ -51,16 +59,16 @@ def _render_live_radar_panel(
         for al in ai_cycle.get("ai_alerts") or []:
             if al["type"] == "SELL_STOP":
                 st.error(f"🤖🚨 {al['message']}")
-            elif al["type"] == "SELL_PROFIT":
+            elif al["type"] in ("SELL_PROFIT", "SELL_PARTIAL", "REVERSE_T_SELL"):
                 st.warning(f"🤖💰 {al['message']}")
             else:
                 st.success(f"🤖🔔 {al['message']}")
 
     if alerts:
         for al in alerts:
-            if al["type"] == "SELL_STOP":
+            if al["type"] in ("SELL_STOP", "SECTOR_MELTDOWN"):
                 st.error(f"🚨 {al['message']}")
-            elif al["type"] == "SELL_PROFIT":
+            elif al["type"] in ("SELL_PROFIT", "SELL_PARTIAL", "REVERSE_T_SELL"):
                 st.warning(f"💰 {al['message']}")
             else:
                 st.success(f"🔔 {al['message']}")
@@ -71,11 +79,121 @@ def _render_live_radar_panel(
         st.dataframe(live_df, use_container_width=True, hide_index=True)
 
 
-def render_screener_and_watch() -> None:
-    st.title("📡 策略选股（自动排雷）与 AI 动态决策盯盘雷达")
-    st.caption("量化选股 → 5项排雷 → 推送盯盘 → AI 结合实时大盘与板块走势动态判定「买/卖/观望」并自动调整防守位与止盈位。")
+def _render_three_scenarios_tab() -> None:
+    """Tab 1：16大主线动态板块时钟 + 三大买入场景一站式实战选股."""
+    st.subheader("🧭 16大活跃主线动态板块时钟 & 三大买入场景选股")
+    st.caption(
+        "动态时钟(活跃主线 + 历史T50/D50×阶段系数 + 跌停潮深空间锁 + 跷跷板拥挤度) → "
+        "7项排雷双轨分流 → 三大买入场景(1A妖股/1B早盘绿盘/2板块共振控高/3A左侧4维加仓/3B双放量三浪绿盘低吸)。"
+    )
 
-    tab_scr, tab_watch = st.tabs(["🎯 策略选股 & 自动排雷盾", "🤖 实时 AI 动态盯盘雷达"])
+    c_top1, c_top2, c_top3, c_top4 = st.columns([1.4, 1.3, 1.3, 1.6])
+    src_s = c_top1.selectbox("实时行情源", ["腾讯免费(0积分)", "通达信 tdxAIDATA"], index=0, key="s3_quote_src")
+    quote_src = "tencent" if "腾讯" in src_s else "tdx"
+    max_per = c_top2.number_input("每场景展示(双榜各半)", min_value=2, max_value=12, value=6, step=2, key="s3_max_per")
+    only_active_clk = c_top3.checkbox("时钟仅看活跃主线", value=True, key="s3_only_active")
+    run_scan = c_top4.button("🚀 一键扫描三大买入场景", type="primary", use_container_width=True)
+
+    if st.button("🔄 刷新动态板块时钟", key="btn_refresh_clock"):
+        st.session_state["sector_clock_res"] = compute_dynamic_sector_clock(force_refresh=True)
+
+    if "sector_clock_res" not in st.session_state:
+        with st.spinner("正在计算 16 大主线动态板块时钟（本地数据湖 DuckDB 聚合）..."):
+            st.session_state["sector_clock_res"] = compute_dynamic_sector_clock()
+
+    clk = st.session_state.get("sector_clock_res") or {}
+    if not clk.get("ok"):
+        st.error(clk.get("error") or "无法计算板块时钟")
+        return
+
+    ms = clk.get("market_summary") or {}
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("数据日期", clk.get("as_of_date", "-"))
+    m2.metric("市场阶段 / 周期系数", f"{clk.get('market_regime')} (×{clk.get('regime_mult')})")
+    m3.metric("全A涨停 / 跌停", f"{ms.get('mkt_zt', 0)} / {ms.get('mkt_dt', 0)}")
+    m4.metric("3日累计跌停", f"{ms.get('mkt_dt_3d', 0)} 家")
+    m5.metric("成交额 / 上涨占比", f"{ms.get('total_amt_yi', 0):.0f}亿 / {ms.get('up_ratio', 0)}%")
+
+    if clk.get("crash_wave_lock"):
+        st.error("🔒 **系统性跌停潮深空间锁已触发**（3日跌停≥90且当日≥25）：自动拦截浅回调抄底，仅放行深跌企稳（回撤≥14%且≥7天）！")
+    else:
+        st.success("✅ **跌停潮深空间锁未触发**：正常按各主线动态标尺（T50/D50）判定 4 维左侧共振与右侧回踩。")
+
+    clk_df: pd.DataFrame = clk["clock_df"]
+    show_cols = [
+        "主线板块", "活跃", "阶段判定", "10日涨停", "今日涨停", "炸板率(%)",
+        "今日涨跌(%)", "回调天数", "自高点回撤(%)", "量能比峰值",
+        "动态标尺(天/幅)", "4维命中", "跷跷板属性", "拥挤分位(%)", "策略动作建议",
+    ]
+    view_clk = clk_df[clk_df["_is_active"]] if only_active_clk else clk_df
+    st.dataframe(view_clk[show_cols], use_container_width=True, hide_index=True)
+
+    st.divider()
+    if run_scan:
+        with st.spinner("正在执行 7 项排雷盾 + 活跃主线过滤 + 历史同涨停搭档匹配 + 三大买入场景扫描..."):
+            scan_res = run_three_scenarios_scanner(quote_source=quote_src, max_per_scene=int(max_per))
+        st.session_state["s3_scan_res"] = scan_res
+        if scan_res.get("ok") and scan_res.get("clock"):
+            st.session_state["sector_clock_res"] = scan_res["clock"]
+
+    scan_res = st.session_state.get("s3_scan_res")
+    if scan_res:
+        if not scan_res.get("ok"):
+            st.error(scan_res.get("error"))
+        else:
+            sdf: pd.DataFrame = scan_res["df"]
+            sc_cnt = scan_res.get("scene_counts") or {}
+            if sc_cnt:
+                st.caption("各场景命中数：" + " | ".join(f"{k}: **{v}只**" for k, v in sc_cnt.items()))
+            if sdf.empty:
+                st.warning("当前盘口下暂无同时通过 7 项排雷盾与三大场景纪律的标的（宁缺毋滥，可空仓观望或等 14:45 尾盘再扫）。")
+            else:
+                scenes_avail = sdf["买入场景"].unique().tolist()
+                picked_scenes = st.multiselect("按买入场景筛选", options=scenes_avail, default=scenes_avail, key="s3_scene_filter")
+                view_sdf = sdf[sdf["买入场景"].isin(picked_scenes)].copy()
+                st.dataframe(view_sdf, use_container_width=True, hide_index=True)
+
+                st.markdown("#### 🔗 一键推送到「AI 动态盯盘雷达」（自动匹配盘中/尾盘模式）")
+                p1, p2 = st.columns([3, 1.2])
+                sel_syms = p1.multiselect(
+                    "勾选要加入盯盘雷达的标的（硬上限：同时持仓不超过 4 只，单板块不超过 2 只）",
+                    options=view_sdf["symbol"].tolist(),
+                    default=view_sdf["symbol"].tolist()[:4],
+                    key="s3_push_syms",
+                )
+                if p2.button("📲 推送选中标的到盯盘雷达", type="primary", key="s3_push_btn"):
+                    sub = view_sdf[view_sdf["symbol"].isin(sel_syms)]
+                    payload = []
+                    for r in sub.to_dict(orient="records"):
+                        sc_name = str(r.get("买入场景") or "")
+                        wm = "尾盘确认模式(14:45)" if ("场景3" in sc_name) else "盘中实时盯盘"
+                        payload.append({
+                            "symbol": r["symbol"],
+                            "name": r["name"],
+                            "source_strategy": f"{sc_name} | {r['建议仓位']}",
+                            "buy_price": r["分时均价"] if r.get("分时均价", 0) > 0 else r["现价"],
+                            "defense_price": r["建议防守位"],
+                            "target_price": r["第一止盈位"],
+                            "watch_mode": wm,
+                            "risk_summary": r.get("选股理由", ""),
+                        })
+                    cnt = push_to_watch_radar(payload)
+                    st.session_state.pop("latest_watch_df", None)
+                    st.success(f"已推送 {cnt} 只标的至【实时 AI 动态盯盘雷达】（场景3标的已自动设为 14:45 尾盘确认模式）！")
+
+
+def render_screener_and_watch() -> None:
+    st.title("📡 实战选股（动态板块时钟 + 三大场景）与 AI 动态盯盘雷达")
+    st.caption("16大主线动态时钟 → 7项排雷双轨分流 → 三大买入场景 → V2.2 阶梯移动防守 & 高偏离反T实时盯盘。")
+
+    tab_s3, tab_scr, tab_watch = st.tabs([
+        "🧭 三大场景实战选股 & 动态板块时钟",
+        "🎯 单策略精筛 & 自动排雷盾",
+        "🤖 实时 AI 动态盯盘雷达",
+    ])
+
+    with tab_s3:
+        _render_three_scenarios_tab()
 
     with tab_scr:
         strategies = list_published_strategies(only_enabled=True)
@@ -208,9 +326,13 @@ def render_screener_and_watch() -> None:
         if b3.button("🔔 测试桌面弹窗"):
             ok_pop = send_test_desktop_notification()
             if ok_pop:
-                st.toast("🔔 已发送 macOS 测试弹窗！如未看到请检查系统通知→脚本编辑器权限。")
+                sys_name = platform.system()
+                if sys_name == "Windows":
+                    st.toast("🔔 已发送 Windows 桌面气泡通知！如未看到请检查右下角系统通知/勿扰模式。")
+                else:
+                    st.toast("🔔 已发送 macOS 测试弹窗！如未看到请检查系统通知→脚本编辑器权限。")
             else:
-                st.warning("当前系统非 macOS，仅支持页面内横幅告警。")
+                st.warning("当前系统暂不支持原生桌面弹窗，仅支持页面内横幅告警。")
         if b4.button("🧹 清空盯盘队列"):
             clear_watch_radar()
             st.session_state.pop("latest_watch_df", None)
@@ -282,12 +404,13 @@ def render_screener_and_watch() -> None:
                 )
 
         st.divider()
-        with st.expander("⚙️ 手工添加盯盘标的 / 设置持仓状态与参考成本"):
-            m1, m2, m3, m4 = st.columns([1.2, 1.2, 1.4, 1.1])
+        with st.expander("⚙️ 手工添加盯盘标的 / 设置持仓状态、决策模式与参考成本"):
+            m1, m2, m3, m4, m4b = st.columns([1.0, 1.0, 1.2, 1.3, 1.0])
             m_sym = m1.text_input("代码 (如 002222)", key="manual_watch_sym")
             m_name = m2.text_input("名称", key="manual_watch_name")
-            m_pos = m3.selectbox("持仓状态（不传手数金额）", options=POSITION_STATUS_OPTIONS, index=0, key="manual_watch_pos")
-            m_cost = m4.number_input("参考成本价(可选)", min_value=0.0, value=0.0, step=0.1, key="manual_watch_cost")
+            m_pos = m3.selectbox("持仓状态（不传手数）", options=POSITION_STATUS_OPTIONS, index=0, key="manual_watch_pos")
+            m_mode = m4.selectbox("交易决策模式", options=WATCH_MODE_OPTIONS, index=0, key="manual_watch_mode")
+            m_cost = m4b.number_input("参考成本价", min_value=0.0, value=0.0, step=0.1, key="manual_watch_cost")
 
             m5, m6, m7, m8 = st.columns([1.2, 1.2, 1.2, 1.3])
             m_buy = m5.number_input("初始买点/低吸位", min_value=0.0, value=0.0, step=0.1, key="manual_watch_buy")
@@ -300,6 +423,7 @@ def render_screener_and_watch() -> None:
                         "name": m_name.strip() or m_sym.strip(),
                         "source_strategy": "手工持仓/自选",
                         "position_status": m_pos,
+                        "watch_mode": m_mode,
                         "cost_price": m_cost,
                         "buy_price": m_buy,
                         "defense_price": m_def,
@@ -311,17 +435,31 @@ def render_screener_and_watch() -> None:
 
             cur_df = st.session_state.get("latest_watch_df")
             if cur_df is not None and not cur_df.empty:
-                st.markdown("**修改已有标的的持仓状态 / 锚点**：")
-                u1, u2, u3 = st.columns([1.5, 1.5, 1.2])
+                st.markdown("**修改已有标的的持仓状态 / 决策模式 / 锚点**：")
+                u1, u2, u2b, u3 = st.columns([1.2, 1.3, 1.4, 1.1])
                 u_sym = u1.selectbox("选择标的", [""] + cur_df["代码"].tolist())
                 u_pos = u2.selectbox("持仓状态", options=POSITION_STATUS_OPTIONS, index=0, key="upd_pos")
+                u_mode = u2b.selectbox("交易决策模式", options=WATCH_MODE_OPTIONS, index=0, key="upd_mode")
                 u_cost = u3.number_input("参考成本价", min_value=0.0, value=0.0, step=0.1, key="upd_cost")
                 u4, u5, u6, u7 = st.columns([1.2, 1.2, 1.2, 1.2])
                 u_buy = u4.number_input("新买点/低吸", min_value=0.0, value=0.0, step=0.1, key="upd_buy")
                 u_def = u5.number_input("新防守位", min_value=0.0, value=0.0, step=0.1, key="upd_def")
                 u_tp = u6.number_input("新止盈位", min_value=0.0, value=0.0, step=0.1, key="upd_tp")
                 if u_sym and u7.button("更新状态与点位"):
-                    update_watch_prices(u_sym, u_buy, u_def, u_tp, position_status=u_pos, cost_price=u_cost)
+                    update_watch_prices(u_sym, u_buy, u_def, u_tp, position_status=u_pos, cost_price=u_cost, watch_mode=u_mode)
+                    st.session_state.pop("latest_watch_df", None)
+                    st.rerun()
+
+                st.markdown("**⚡ 记录/清除今日高偏离反T高抛价**（记录后，现价较该价回落 ≥2.0% 且守住防守位时自动触发接回提醒）：")
+                rt1, rt2, rt3, rt4 = st.columns([1.4, 1.2, 1.2, 1.2])
+                rt_sym = rt1.selectbox("选择反T标的", [""] + cur_df["代码"].tolist(), key="rt_sym_sel")
+                rt_px = rt2.number_input("今日高抛成交价", min_value=0.0, value=0.0, step=0.05, key="rt_sell_px")
+                if rt_sym and rt3.button("记录反T高抛价", key="btn_set_rt"):
+                    record_reverse_t_sell(rt_sym, rt_px)
+                    st.session_state.pop("latest_watch_df", None)
+                    st.rerun()
+                if rt_sym and rt4.button("清除反T记录", key="btn_clr_rt"):
+                    record_reverse_t_sell(rt_sym, 0.0)
                     st.session_state.pop("latest_watch_df", None)
                     st.rerun()
 

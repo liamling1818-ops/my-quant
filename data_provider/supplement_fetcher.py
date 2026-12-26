@@ -161,7 +161,7 @@ def load_local_lake_risk_map(symbols: list[str]) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {s: {} for s in norm_syms}
 
     # 1. 名称与 ST 状态
-    inst_glob = str(lake / "staging/instruments/**/*.parquet")
+    inst_glob = (lake / "staging/instruments/**/*.parquet").as_posix()
     try:
         inst_df = con.execute(
             f"SELECT symbol, MAX(name) AS name FROM read_parquet('{inst_glob}', hive_partitioning=true) "
@@ -173,7 +173,7 @@ def load_local_lake_risk_map(symbols: list[str]) -> dict[str, dict[str, Any]]:
         pass
 
     # 2. 近 25 日量价（5 日均成交额 & 20 日年化波动率）
-    bars_glob = str(lake / "staging/daily_bars/**/*.parquet")
+    bars_glob = (lake / "staging/daily_bars/**/*.parquet").as_posix()
     try:
         bars_df = con.execute(
             f"SELECT symbol, trade_date, close, amount FROM read_parquet('{bars_glob}', hive_partitioning=true) "
@@ -194,7 +194,7 @@ def load_local_lake_risk_map(symbols: list[str]) -> dict[str, dict[str, Any]]:
         pass
 
     # 3. 未来 30 天限售解禁（优先读本地 CNEquity share_unlock_schedule）
-    unlock_glob = str(lake / "staging/share_unlock_schedule/**/*.parquet")
+    unlock_glob = (lake / "staging/share_unlock_schedule/**/*.parquet").as_posix()
     try:
         today = date.today()
         end_d = today + timedelta(days=30)
@@ -455,7 +455,7 @@ def load_local_tech_anchors(symbols: list[str]) -> dict[str, dict[str, Any]]:
     missing = [s for s in norm_syms if s not in _TECH_ANCHOR_CACHE]
     lake = BASE_DIR / "data" / "cnequity-all"
     if missing and lake.exists():
-        bars_glob = str(lake / "staging/daily_bars/**/*.parquet")
+        bars_glob = (lake / "staging/daily_bars/**/*.parquet").as_posix()
         sym_sql = ",".join(repr(s) for s in sorted(set(missing)))
         try:
             con = duckdb.connect()
