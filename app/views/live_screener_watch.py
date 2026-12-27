@@ -10,6 +10,14 @@ import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 
+from ai.sentiment_anchor_engine import (
+    NEWS_BRIEF_BASE_URL,
+    evaluate_anchors_and_sentiment_live,
+    extract_news_bullish_themes,
+    fetch_daily_news_brief,
+    load_premarket_plan,
+    parse_premarket_strategy,
+)
 from ai.stock_analyzer import analyze_single_stock_with_ai
 from config import BASE_DIR
 from data_provider.supplement_fetcher import fetch_tencent_realtime_snapshots
@@ -437,8 +445,11 @@ def _render_three_scenarios_tab() -> None:
         mkt_score = float(clk.get("mkt_score", 50.0) or 50.0)
         allowed_slots = int(clk.get("allowed_slots", 4))
         gate_short = (
-            f"🟠 {mkt_score:.0f}分·冰点蓄势" if (allowed_slots == 0 and clk.get("bottom_ready"))
-            else (f"🔴 {mkt_score:.0f}分·0仓关闸" if allowed_slots == 0 else (f"🟡 {mkt_score:.0f}分·限2仓" if allowed_slots <= 2 else f"🟢 {mkt_score:.0f}分·满4仓"))
+            f"⚡ {mkt_score:.0f}分·弱市修复(限T+2)" if (clk.get("weak_rebound") and mkt_score < 60.0)
+            else (
+                f"🟠 {mkt_score:.0f}分·冰点蓄势" if (allowed_slots == 0 and clk.get("bottom_ready"))
+                else (f"🔴 {mkt_score:.0f}分·0仓关闸" if allowed_slots == 0 else (f"🟡 {mkt_score:.0f}分·限2仓" if allowed_slots <= 2 else f"🟢 {mkt_score:.0f}分·满4仓"))
+            )
         )
         gate_sub = f"历史湖 {clk.get('as_of_date', '-')}"
         style_short = str(clk.get("style_compass") or "🔄 均衡轮动").split("（")[0]
@@ -467,12 +478,17 @@ def _render_three_scenarios_tab() -> None:
 
     # 折叠抽屉：完整 16 大主线板块时钟 & 参数设置（平时不占屏）
     with st.expander("📊 展开完整 16 大主线板块时钟 & 参数设置", expanded=False):
-        p1, p2, p3, p4 = st.columns([1.4, 1.2, 1.2, 1.2])
+        p1, p2, p3, p4, p5 = st.columns([1.3, 1.0, 1.3, 1.0, 1.1])
         src_s = p1.selectbox("实时行情源", ["腾讯免费(0积分)", "通达信 tdxAIDATA"], index=0, key="s3_quote_src")
         quote_src = "tencent" if "腾讯" in src_s else "tdx"
-        max_per = p2.number_input("每场景展示条数", min_value=2, max_value=12, value=6, step=2, key="s3_max_per")
-        only_active_clk = p3.checkbox("仅看活跃主线", value=True, key="s3_only_active")
-        if p4.button("🔄 刷新板块时钟", key="btn_refresh_clock", use_container_width=True):
+        max_per = p2.number_input("每池条数", min_value=2, max_value=12, value=6, step=2, key="s3_max_per")
+        max_stretch_z = p3.slider(
+            "控高上限 (Stretch_Z)",
+            min_value=1.0, max_value=2.6, value=1.8, step=0.1, key="s3_max_z",
+            help="个股自适应拉伸度上限（0.45*ATR乖离 + 0.30*布林Z + 0.25*5日动量Z），越低越严控追高，默认 1.8",
+        )
+        only_active_clk = p4.checkbox("仅看活跃主线", value=True, key="s3_only_active")
+        if p5.button("🔄 刷新板块时钟", key="btn_refresh_clock", use_container_width=True):
             st.session_state["sector_clock_res"] = compute_dynamic_sector_clock(force_refresh=True)
             st.rerun()
 
@@ -492,10 +508,15 @@ def _render_three_scenarios_tab() -> None:
     # 读取参数（即使抽屉未展开也确保有默认值）
     quote_src = "tencent" if "腾讯" in str(st.session_state.get("s3_quote_src", "腾讯")) else "tdx"
     max_per = int(st.session_state.get("s3_max_per", 6))
+    max_stretch_z = float(st.session_state.get("s3_max_z", 1.8))
 
     if run_scan:
-        with st.spinner("正在扫描沪深主板 10cm（硬排雷 + 活跃主线 + 五大场景 + K线承接排序）..."):
-            scan_res = run_three_scenarios_scanner(quote_source=quote_src, max_per_scene=max_per)
+        with st.spinner("正在扫描沪深主板 10cm（硬排雷 + 活跃主线 + 自适应Stretch_Z控高 + K线承接排序）..."):
+            scan_res = run_three_scenarios_scanner(
+                quote_source=quote_src,
+                max_per_scene=max_per,
+                max_stretch_z=max_stretch_z,
+            )
         st.session_state["s3_scan_res"] = scan_res
         if scan_res.get("ok") and scan_res.get("clock"):
             st.session_state["sector_clock_res"] = overlay_live_market_clock(scan_res["clock"])
@@ -555,7 +576,7 @@ def _render_three_scenarios_tab() -> None:
                         "主线板块": r["主线板块"],
                         "活跃基因 / 场景": f"{gene_s} · {sc_short}",
                         "现价 / 涨跌": f"{r['现价']:.2f} ({r['涨跌(%)']:+.2f}%)",
-                        "量比": f"{r['预估量比']:.2f}x",
+                        "量比 / 拉伸Z": f"{r['预估量比']:.2f}x / Z={float(r.get('拉伸Z', 0.0)):.2f}",
                         "买 / 防守 / 止盈": f"{buy_px:.2f} / {r['建议防守位']:.2f} / {r['第一止盈位']:.2f}",
                         "风险 & 理由": f"{risk_s} {str(r.get('选股理由', ''))}",
                         "_symbol": r["symbol"],
@@ -718,16 +739,289 @@ def _render_three_scenarios_tab() -> None:
     st.markdown("<div style='height: 60px;'></div>", unsafe_allow_html=True)
 
 
+def _render_sentiment_anchor_tab() -> None:
+    """Tab 2：AI 情绪因子（每日新闻早报 + 大神盘前锚定早盘实时核验）驱动 V2.6 精选 12 支."""
+    st.caption(
+        f"📡 **工作原理**：① 读取 [每日要闻早报]({NEWS_BRIEF_BASE_URL}) 提炼利好主线；"
+        "② 拆解大神盘前策略为早盘可量化锚定条件；③ 盘中（09:25/09:40/10:00 随时点击）实时核验哪些板块兑现并加分；"
+        "④ 叠加同一套定稿版 **V2.6 选股策略**（硬排雷 + Stretch_Z控高 + L2强共振 + 筹码阻力 + 3A热点记忆），精选输出 **最多 12 支** 标的。"
+    )
+
+    # 初始化本地持久化盘前计划与新闻缓存
+    if "sent_premarket_plan" not in st.session_state:
+        st.session_state["sent_premarket_plan"] = load_premarket_plan()
+    if "sent_news_raw" not in st.session_state:
+        with st.spinner("正在拉取每日要闻早报（daily-news-brief）..."):
+            raw_n = fetch_daily_news_brief()
+            st.session_state["sent_news_raw"] = raw_n
+            st.session_state["sent_news_ana"] = extract_news_bullish_themes(raw_n, use_ai=False) if raw_n.get("ok") else {}
+
+    plan = st.session_state["sent_premarket_plan"]
+    news_raw = st.session_state.get("sent_news_raw") or {}
+    news_ana = st.session_state.get("sent_news_ana") or {}
+
+    # === 第一区：左右双卡（新闻早报利好 + 大神盘前策略输入与拆解） ===
+    col_news, col_plan = st.columns([1.05, 1.15])
+
+    with col_news.container(border=True):
+        st.markdown("#### 📰 1. 每日新闻早报 · 利好板块提炼")
+        avail_dates = news_raw.get("available_dates") or []
+        nc1, nc2, nc3 = st.columns([1.2, 1.0, 1.2])
+        sel_news_dt = nc1.selectbox(
+            "早报日期",
+            options=avail_dates if avail_dates else [news_raw.get("date") or "最新"],
+            index=0,
+            key="sent_news_date_sel",
+        )
+        use_ai_news = nc2.checkbox("🤖 启用AI提炼", value=True, key="sent_use_ai_news", help="已配置本机AI/API时调用大模型深度提炼，未配置自动用高精度产业词典兜底")
+        if nc3.button("🔄 拉取并提炼", use_container_width=True, key="sent_btn_refresh_news"):
+            with st.spinner("正在拉取最新新闻早报并提炼利好板块..."):
+                dt_arg = sel_news_dt if sel_news_dt in avail_dates else None
+                nr = fetch_daily_news_brief(target_date=dt_arg, force_refresh=True)
+                st.session_state["sent_news_raw"] = nr
+                st.session_state["sent_news_ana"] = extract_news_bullish_themes(nr, use_ai=use_ai_news) if nr.get("ok") else {}
+                st.session_state.pop("sent_live_eval", None)
+                st.rerun()
+
+        if not news_raw.get("ok"):
+            st.error(news_raw.get("error") or "新闻早报拉取失败")
+        else:
+            st.caption(
+                f"📅 **{news_raw.get('date')}**（更新：{news_raw.get('updated_at','-')}） | "
+                f"引擎：`{news_ana.get('engine', '本地规则')}` | 宏观定调：**{news_ana.get('macro_tone', '-')}**"
+            )
+            if news_raw.get("editor_note"):
+                st.info(news_raw["editor_note"])
+            b_list = news_ana.get("bullish_themes") or []
+            if b_list:
+                bdf = pd.DataFrame([
+                    {
+                        "利好主线": x["theme"],
+                        "新闻加分": f"+{float(x.get('score', 0)):.1f}",
+                        "催化关键词": " / ".join(x.get("catalysts") or [])[:28],
+                        "核心逻辑": x.get("reason", ""),
+                    }
+                    for x in b_list
+                ])
+                st.dataframe(bdf, use_container_width=True, hide_index=True, height=min(245, 42 + 35 * len(bdf)))
+            risks = news_ana.get("risk_alerts") or []
+            if risks:
+                st.caption("⚠️ **新闻风险提醒**：" + "；".join(risks[:2]))
+
+    with col_plan.container(border=True):
+        st.markdown("#### 📜 2. 大神盘前策略 · 早盘锚定拆解")
+        st.caption(
+            f"当前存档更新时间：`{plan.get('updated_at', '-')}` | 解析引擎：`{plan.get('engine', '-')}` | "
+            f"已拆解 **{len(plan.get('sector_anchors') or [])}** 个板块、**{len(plan.get('all_named_stocks') or [])}** 只点名股"
+        )
+        with st.expander("✏️ 粘贴 / 更新明日大神盘前策略原文", expanded=False):
+            raw_in = st.text_area(
+                "直接粘贴盘前策略全文（自动去水帖、自动识别股票代码与 15/20/30 分钟锚定条件）",
+                value=str(plan.get("raw_text") or ""),
+                height=220,
+                key="sent_premarket_textarea",
+            )
+            pc1, pc2 = st.columns([1.2, 1.2])
+            use_ai_plan = pc1.checkbox("🤖 优先AI结构化拆解", value=True, key="sent_use_ai_plan")
+            if pc2.button("💾 重新解析并保存锚定", type="primary", use_container_width=True, key="sent_btn_parse_plan"):
+                if len(raw_in.strip()) < 20:
+                    st.warning("请先粘贴完整的盘前策略文本。")
+                else:
+                    with st.spinner("正在去水并结构化拆解盘前板块锚定条件..."):
+                        new_plan = parse_premarket_strategy(raw_in, use_ai=use_ai_plan, save=True)
+                        st.session_state["sent_premarket_plan"] = new_plan
+                        st.session_state.pop("sent_live_eval", None)
+                        st.rerun()
+
+        m_notes = plan.get("market_notes") or []
+        d_notes = plan.get("discipline_notes") or []
+        if m_notes:
+            st.markdown("**🧭 大盘与仓位要点**：")
+            for mn in m_notes[:3]:
+                st.caption(f"• {mn}")
+        if d_notes:
+            with st.expander("📌 展开跨年/选股核心纪律摘录", expanded=False):
+                for dn in d_notes:
+                    st.caption(f"• {dn}")
+
+    # === 第二区：早盘实时锚定核验 & 情绪驱动 12 支精选选股 ===
+    st.markdown("#### 🎯 3. 早盘实时锚定核验 & 情绪加分选股（总计精选 12 支）")
+    k1, k2, k3, k4, k5 = st.columns([1.3, 1.15, 1.05, 1.3, 1.5])
+    focus_boosted = k1.checkbox(
+        "🎯 仅聚焦情绪加分板块",
+        value=True,
+        key="sent_focus_boosted",
+        help="勾选后只在新闻利好或早盘锚定达标/加分的板块内用 V2.6 策略精选 12 支；取消则全市场主线叠加情绪分排序",
+    )
+    sim_prev = k2.checkbox(
+        "🧪 盘前模拟演练",
+        value=False,
+        key="sent_sim_prev",
+        help="非交易时段/盘前未开盘时，勾选可用上一交易日盘口模拟核验锚定并试跑 12 支选股；09:25 后自动走实时盘口",
+    )
+    total_cap = k3.number_input("精选总数", min_value=6, max_value=18, value=12, step=2, key="sent_total_cap")
+    max_z_sent = k4.slider("控高上限 (Z)", min_value=1.0, max_value=2.6, value=1.8, step=0.1, key="sent_max_z")
+    run_sent_btn = k5.button("🚀 核验锚定并精选12支", type="primary", use_container_width=True, key="sent_btn_run_all")
+
+    # 首次进入自动做一次轻量盘口核验（仅 0.4s，不阻塞页面）
+    if "sent_live_eval" not in st.session_state or run_sent_btn:
+        with st.spinner("正在拉取 0 积分实时盘口，核验盘前核心锚定股与 ETF 兑现情况..."):
+            ev_res = evaluate_anchors_and_sentiment_live(
+                plan=plan,
+                news_analysis=news_ana,
+                simulate_prev_close=sim_prev,
+            )
+            st.session_state["sent_live_eval"] = ev_res
+
+    ev_res = st.session_state.get("sent_live_eval") or {}
+    if ev_res:
+        st.caption(f"{ev_res.get('session_note', '')} · 刷新时间 `{ev_res.get('captured_at', '-')}`")
+        sec_df: pd.DataFrame = ev_res.get("sector_eval_df", pd.DataFrame())
+        if not sec_df.empty:
+            st.dataframe(sec_df, use_container_width=True, hide_index=True, height=min(340, 44 + 35 * len(sec_df)))
+        rule_df: pd.DataFrame = ev_res.get("rule_detail_df", pd.DataFrame())
+        if not rule_df.empty:
+            with st.expander(f"🔍 展开逐条锚定标的实时盘口核验明细（共 {len(rule_df)} 条规则）", expanded=False):
+                st.dataframe(rule_df, use_container_width=True, hide_index=True, height=min(480, 44 + 35 * len(rule_df)))
+
+    if run_sent_btn:
+        quote_src = "tencent" if "腾讯" in str(st.session_state.get("s3_quote_src", "腾讯")) else "tdx"
+        with st.spinner(f"正在叠加「新闻利好 + 盘前锚定」情绪分，执行 V2.6 策略精选最多 {int(total_cap)} 支主板 10cm 候选股..."):
+            sent_scan = run_three_scenarios_scanner(
+                quote_source=quote_src,
+                max_stretch_z=float(max_z_sent),
+                theme_bonus_map=ev_res.get("theme_bonus_map") or {},
+                theme_bonus_reasons=ev_res.get("theme_bonus_reasons") or {},
+                anchor_boost_symbols=ev_res.get("anchor_boost_symbols") or {},
+                focus_boosted_themes_only=bool(focus_boosted),
+                total_limit=int(total_cap),
+            )
+            st.session_state["sent_scan_res"] = sent_scan
+
+    sent_scan = st.session_state.get("sent_scan_res")
+    if not sent_scan:
+        st.info("点击上方 **「🚀 核验锚定并精选12支」**，即可结合实时锚定兑现与新闻利好，运行同一套 V2.6 策略输出精选 12 支候选股。")
+    elif not sent_scan.get("ok"):
+        st.error(sent_scan.get("error") or "选股失败")
+    else:
+        sdf_s: pd.DataFrame = sent_scan.get("df", pd.DataFrame())
+        sc_cnt = sent_scan.get("scene_counts") or {}
+        if sdf_s.empty:
+            st.warning("当前情绪加分板块下暂无同时满足 V2.6 严选形态与排雷规则的标的（可取消勾选「仅聚焦情绪加分板块」扩大视野，或等 09:35~09:45 放量后重扫）。")
+        else:
+            st.success(
+                f"✅ 本轮情绪驱动 V2.6 精选共输出 **{len(sdf_s)} 支** 主板 10cm 标的"
+                f"（⚡热板优先 {sc_cnt.get('⚡早盘热板·活跃优先', 0)} · 🔥活跃池 {sc_cnt.get('🔥活跃基因池(涨停/放量)', 0)} · 📐策略池 {sc_cnt.get('📐策略形态池(趋势/低吸)', 0)}）"
+            )
+            compact_rows = []
+            k_labels = []
+            k_map = {}
+            for r in sdf_s.to_dict(orient="records"):
+                buy_px = r["分时均价"] if r.get("分时均价", 0) > 0 else r["现价"]
+                tier_s = str(r.get("选股分层", "")).replace("⚡早盘热板·活跃优先", "⚡热板优先").replace("🔥活跃基因池(涨停/放量)", "🔥活跃池").replace("📐策略形态池(趋势/低吸)", "📐策略池")
+                sc_short = str(r.get("买入场景", "")).split("·")[0]
+                risk_s = str(r.get("形态风险", "✅")).replace("✅形态健康", "✅")
+                lbl = f"{r['name']} ({r['symbol']}) · {r['主线板块']}"
+                k_labels.append(lbl)
+                k_map[lbl] = r
+                compact_rows.append({
+                    "分层": tier_s,
+                    "名称(代码)": f"{r['name']} ({r['symbol'][:6]})",
+                    "主线板块": r["主线板块"],
+                    "情绪分": f"{float(r.get('情绪加分', 0.0)):+.1f}",
+                    "场景 / 基因": f"{sc_short} · {r.get('活跃基因', '')}",
+                    "现价 / 涨跌": f"{r['现价']:.2f} ({r['涨跌(%)']:+.2f}%)",
+                    "量比 / 拉伸Z": f"{r['预估量比']:.2f}x / Z={float(r.get('拉伸Z', 0.0)):.2f}",
+                    "买 / 防守 / 止盈": f"{buy_px:.2f} / {r['建议防守位']:.2f} / {r['第一止盈位']:.2f}",
+                    "情绪催化 & 选股理由": f"{risk_s} {str(r.get('选股理由', ''))}",
+                })
+            cdf_s = pd.DataFrame(compact_rows)
+            ev_sent_tbl = st.dataframe(
+                cdf_s,
+                use_container_width=True,
+                hide_index=True,
+                height=min(560, 48 + 36 * len(cdf_s)),
+                on_select="rerun",
+                selection_mode="multi-row",
+                column_config={"情绪催化 & 选股理由": st.column_config.TextColumn("情绪催化 & 选股理由", width="large")},
+                key="sent_12_df",
+            )
+            sel_idx = (ev_sent_tbl.get("selection") or {}).get("rows") or []
+            p1, p2 = st.columns([2.5, 1.5])
+            p1.caption("💡 勾选左侧行可一键推送到「🤖 实时 AI 动态盯盘雷达」；点击单行立即在下方查看本地日K线与 AI 深度诊断。")
+            if p2.button(
+                f"🚀 推送选中 ({len(sel_idx)}只) 至 AI 盯盘雷达",
+                type="primary",
+                disabled=len(sel_idx) == 0,
+                use_container_width=True,
+                key="sent_push_watch_btn",
+            ):
+                payload = []
+                for idx_i in sel_idx:
+                    if 0 <= idx_i < len(k_labels):
+                        rr = k_map[k_labels[idx_i]]
+                        buy_px = rr["分时均价"] if rr.get("分时均价", 0) > 0 else rr["现价"]
+                        payload.append({
+                            "symbol": rr["symbol"],
+                            "name": rr["name"],
+                            "source_strategy": f"情绪锚定12支·{rr.get('买入场景','')}",
+                            "position_status": "空仓观察(待买)",
+                            "watch_mode": "波段趋势(吃主升)",
+                            "buy_price": buy_px,
+                            "defense_price": rr["建议防守位"],
+                            "target_price": rr["第一止盈位"],
+                            "risk_summary": rr.get("选股理由", "")[:80],
+                        })
+                if payload:
+                    push_to_watch_radar(payload)
+                    st.session_state.pop("latest_watch_df", None)
+                    st.toast(f"✅ 已推送 {len(payload)} 只情绪精选标的至 AI 盯盘雷达！")
+
+            if sel_idx:
+                rr = k_map[k_labels[sel_idx[-1]]]
+                with st.expander(f"📈 日K线 & 🤖 AI 深度诊断：{rr['name']} ({rr['symbol']})", expanded=True):
+                    da1, da2 = st.columns([3.2, 1.4])
+                    da1.caption(f"主线：**{rr['主线板块']}** | 情绪分：**{float(rr.get('情绪加分', 0.0)):+.1f}** | 场景：**{rr['买入场景']}**")
+                    run_ai_s = da2.button(
+                        f"🤖 AI 深度诊断 {rr['name']}",
+                        type="primary",
+                        use_container_width=True,
+                        key=f"sent_ai_btn_{rr['symbol']}",
+                    )
+                    _render_ai_stock_diagnosis_panel(
+                        symbol=str(rr["symbol"]),
+                        name=str(rr["name"]),
+                        row_context=rr,
+                        market_context=sent_scan.get("clock"),
+                        key_prefix="sent12",
+                        trigger_now=run_ai_s,
+                    )
+                    buy_px = rr["分时均价"] if rr.get("分时均价", 0) > 0 else rr["现价"]
+                    _render_local_daily_kline(
+                        symbol=str(rr["symbol"]),
+                        name=str(rr["name"]),
+                        buy_price=buy_px,
+                        defense_price=float(rr["建议防守位"]),
+                        target_price=float(rr["第一止盈位"]),
+                        days=120,
+                    )
+    st.markdown("<div style='height: 60px;'></div>", unsafe_allow_html=True)
+
+
 def render_screener_and_watch() -> None:
     st.title("🎯 实战选股 & 🤖 AI 动态盯盘")
 
-    tab_s3, tab_watch = st.tabs([
+    tab_s3, tab_sent, tab_watch = st.tabs([
         "🎯 今日选股（3步极简）",
+        "🧠 AI情绪与盘前锚定选股（12支）",
         "🤖 实时 AI 动态盯盘雷达",
     ])
 
     with tab_s3:
         _render_three_scenarios_tab()
+
+    with tab_sent:
+        _render_sentiment_anchor_tab()
 
     with tab_watch:
         st.subheader("AI 动态决策盯盘雷达（大盘 + 板块涨停梯队 + 日内分时形态 + 均线压力支撑）")

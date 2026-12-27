@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from typing import Any
@@ -59,6 +60,17 @@ def scan_risk_shield(
     lake_map = load_local_lake_risk_map(msyms)
     meta_cache = TdxMetaCache()
     in_earnings_season = _is_earnings_blackout_window()
+
+    # 并发批量拉取东财最新业绩预告，避免逐只串行请求拖慢选股响应
+    earnings_map: dict[str, dict[str, Any] | None] = {}
+    if check_earnings_online:
+        uniq_codes = sorted({m.split(".")[0] for m in msyms})
+        if len(uniq_codes) == 1:
+            earnings_map[uniq_codes[0]] = fetch_em_earnings_warning(uniq_codes[0])
+        elif uniq_codes:
+            with ThreadPoolExecutor(max_workers=min(8, len(uniq_codes))) as ex:
+                for c6, info in zip(uniq_codes, ex.map(fetch_em_earnings_warning, uniq_codes)):
+                    earnings_map[c6] = info
 
     results: list[RiskShieldItem] = []
     for msym in msyms:
@@ -114,7 +126,7 @@ def scan_risk_shield(
         # 4. 业绩预亏 / 首亏 / 增亏排雷（财报密集期 1/4/8/10 月下旬自动升级为 🔴 一票否决）
         earnings_info = None
         if check_earnings_online:
-            earnings_info = fetch_em_earnings_warning(code6)
+            earnings_info = earnings_map.get(code6)
             if earnings_info:
                 ptype = earnings_info.get("predict_type", "")
                 if any(k in ptype for k in ("首亏", "增亏", "续亏", "预减")):

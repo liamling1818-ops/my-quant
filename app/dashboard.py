@@ -44,7 +44,7 @@ with st.sidebar:
         options=[
             "📡 实战：策略选股 & 实时盯盘",
             "📊 实战：6时点情绪 · 复盘 · 日志",
-            "🔬 研究：10年回测 & 策略发布",
+            "🔬 研究：时光机选股 & 10年回测",
             "🤖 系统：接入 AI（本地 / API）",
         ],
         index=0,
@@ -63,7 +63,7 @@ if workspace == "📡 实战：策略选股 & 实时盯盘":
     render_screener_and_watch()
 elif workspace == "📊 实战：6时点情绪 · 复盘 · 日志":
     render_emotion_review_journal()
-elif workspace == "🔬 研究：10年回测 & 策略发布":
+elif workspace == "🔬 研究：时光机选股 & 10年回测":
     render_research_hub()
 elif workspace == "🤖 系统：接入 AI（本地 / API）":
     render_ai_settings()

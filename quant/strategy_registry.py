@@ -339,7 +339,7 @@ def run_10yr_fast_backtest(
             FROM bt_feat f
             INNER JOIN bt_mkt m ON f.trade_date = m.trade_date
             WHERE m.mkt_temp <= {float(temp_max)}
-              AND f.raw_close >= 3.0
+              AND f.raw_close > 0.0
               AND f.avg_amt5 >= {float(min_amt_yi) * 1e8}
               AND f.ann_vol20 BETWEEN {float(vol_min)} AND {float(vol_max)}
               AND f.rsi6 < {float(rsi6_max)}
@@ -444,7 +444,7 @@ def run_published_strategy_screener(
         h = g["high"].values.astype(float)
         l = g["low"].values.astype(float)
         a = g["amount"].values.astype(float)
-        if c[-1] < 4.0 or c[-1] > max_price:
+        if c[-1] <= 0 or c[-1] > max_price:
             continue
         avg_amt5_yi = float(np.mean(a[-5:]) / 1e8)
         if avg_amt5_yi < min_amt_yi:

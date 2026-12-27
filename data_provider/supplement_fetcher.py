@@ -10,8 +10,10 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from pathlib import Path
+import threading
 import time
 from typing import Any
 
@@ -32,6 +34,25 @@ EM_PUSH2_HEADERS = {
 # 简单内存缓存（避免盘中 15 秒内重复请求同一池子）
 _POOL_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 _POOL_TTL_SEC = 15.0
+_EARNINGS_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any] | None]] = {}
+_EARNINGS_TTL_SEC = 21600.0  # 6 小时内同股票不重复查东财业绩预告
+
+_CN_CLIENT_LOCK = threading.Lock()
+_CN_HTTP_CLIENT: httpx.Client | None = None
+
+
+def _get_cn_http_client() -> httpx.Client:
+    """复用连接池并强制直连国内财经数据源（trust_env=False 绕开本地 127.0.0.1 代理拖慢或超时）."""
+    global _CN_HTTP_CLIENT
+    if _CN_HTTP_CLIENT is None:
+        with _CN_CLIENT_LOCK:
+            if _CN_HTTP_CLIENT is None:
+                _CN_HTTP_CLIENT = httpx.Client(
+                    trust_env=False,
+                    timeout=httpx.Timeout(6.0, connect=3.5),
+                    limits=httpx.Limits(max_connections=24, max_keepalive_connections=12),
+                )
+    return _CN_HTTP_CLIENT
 
 
 def _fmt_ymd(trade_date: str | date | None) -> str:
@@ -60,7 +81,7 @@ def _fetch_em_topic_pool(endpoint: str, trade_date: str | date | None = None) ->
         "date": ymd,
     }
     try:
-        resp = httpx.get(url, params=params, headers=EM_PUSH2_HEADERS, timeout=10.0)
+        resp = _get_cn_http_client().get(url, params=params, headers=EM_PUSH2_HEADERS, timeout=6.0)
         resp.raise_for_status()
         payload = resp.json()
         data = payload.get("data") or {}
@@ -87,11 +108,16 @@ def _fetch_em_topic_pool(endpoint: str, trade_date: str | date | None = None) ->
 
 
 def fetch_shortline_pools(trade_date: str | date | None = None) -> dict[str, Any]:
-    """一次拉取短线四池（涨停 / 炸板 / 跌停 / 昨日涨停今日表现），用于盘中 6 时点快照与 15:35 归档."""
-    zt = _fetch_em_topic_pool("getTopicZTPool", trade_date)
-    zb = _fetch_em_topic_pool("getTopicZBPool", trade_date)
-    dt = _fetch_em_topic_pool("getTopicDTPool", trade_date)
-    yzt = _fetch_em_topic_pool("getTopicPreviousZTPool", trade_date)
+    """一次并发拉取短线四池（涨停 / 炸板 / 跌停 / 昨日涨停今日表现），用于盘中 6 时点快照与 15:35 归档."""
+    endpoints = (
+        "getTopicZTPool",
+        "getTopicZBPool",
+        "getTopicDTPool",
+        "getTopicPreviousZTPool",
+    )
+    with ThreadPoolExecutor(max_workers=4) as pool_ex:
+        futs = [pool_ex.submit(_fetch_em_topic_pool, ep, trade_date) for ep in endpoints]
+        zt, zb, dt, yzt = [f.result() for f in futs]
 
     zt_items = zt["items"]
     zb_items = zb["items"]
@@ -219,7 +245,14 @@ def load_local_lake_risk_map(symbols: list[str]) -> dict[str, dict[str, Any]]:
 
 
 def fetch_em_earnings_warning(code6: str) -> dict[str, Any] | None:
-    """按需轻量查询东财最新业绩预告（仅用于选股结果排雷，失败静默返回 None）."""
+    """按需轻量查询东财最新业绩预告（仅用于选股结果排雷，直连+缓存，失败静默返回 None）."""
+    today_key = date.today().isoformat()
+    cache_key = (code6, today_key)
+    now_ts = time.time()
+    cached = _EARNINGS_CACHE.get(cache_key)
+    if cached and (now_ts - cached[0]) < _EARNINGS_TTL_SEC:
+        return cached[1]
+
     url = "https://datacenter-web.eastmoney.com/api/data/v1/get"
     params = {
         "reportName": "RPT_PUBLIC_OP_NEWPREDICT",
@@ -231,9 +264,10 @@ def fetch_em_earnings_warning(code6: str) -> dict[str, Any] | None:
         "sortTypes": "-1",
     }
     try:
-        resp = httpx.get(url, params=params, headers=EM_PUSH2_HEADERS, timeout=4.0)
+        resp = _get_cn_http_client().get(url, params=params, headers=EM_PUSH2_HEADERS, timeout=4.0)
         data = (resp.json().get("result") or {}).get("data") or []
         if not data:
+            _EARNINGS_CACHE[cache_key] = (now_ts, None)
             return None
         row = data[0]
         notice_d = str(row.get("NOTICE_DATE") or "")[:10]
@@ -241,12 +275,15 @@ def fetch_em_earnings_warning(code6: str) -> dict[str, Any] | None:
         if notice_d:
             dt = datetime.strptime(notice_d, "%Y-%m-%d").date()
             if (date.today() - dt).days > 120:
+                _EARNINGS_CACHE[cache_key] = (now_ts, None)
                 return None
-        return {
+        res = {
             "predict_type": str(row.get("PREDICT_TYPE") or ""),
             "notice_date": notice_d,
             "report_date": str(row.get("REPORT_DATE") or "")[:10],
         }
+        _EARNINGS_CACHE[cache_key] = (now_ts, res)
+        return res
     except Exception:
         return None
 
@@ -269,16 +306,17 @@ def fetch_tencent_realtime_snapshots(symbols: list[str]) -> dict[str, dict[str, 
         tx_codes.append((norm, f"{prefix}{code6}"))
 
     out: dict[str, dict[str, Any]] = {}
-    # 分批拉取（每批最多 60 只）
-    for i in range(0, len(tx_codes), 60):
-        batch = tx_codes[i:i + 60]
+    batches = [tx_codes[i:i + 60] for i in range(0, len(tx_codes), 60)]
+
+    def _fetch_batch(batch: list[tuple[str, str]]) -> dict[str, dict[str, Any]]:
+        batch_out: dict[str, dict[str, Any]] = {}
         q_str = ",".join(tc for _, tc in batch)
         tx_to_norm = {tc: nm for nm, tc in batch}
         try:
-            resp = httpx.get(
+            resp = _get_cn_http_client().get(
                 f"https://qt.gtimg.cn/q={q_str}",
                 headers={"User-Agent": EM_PUSH2_HEADERS["User-Agent"]},
-                timeout=6.0,
+                timeout=5.0,
             )
             text = resp.content.decode("gbk", errors="ignore")
             for line in text.splitlines():
@@ -311,7 +349,7 @@ def fetch_tencent_realtime_snapshots(symbols: list[str]) -> dict[str, dict[str, 
                         avg = 0.0
                 if avg <= 0 and vol_hand > 0 and amt_wan > 0:
                     avg = (amt_wan * 100.0) / vol_hand
-                out[norm] = {
+                batch_out[norm] = {
                     "Now": str(now),
                     "LastClose": str(pre),
                     "Open": str(opn),
@@ -324,7 +362,15 @@ def fetch_tencent_realtime_snapshots(symbols: list[str]) -> dict[str, dict[str, 
                     "Source": "tencent_free",
                 }
         except Exception:
-            continue
+            pass
+        return batch_out
+
+    if len(batches) == 1:
+        out.update(_fetch_batch(batches[0]))
+    else:
+        with ThreadPoolExecutor(max_workers=min(6, len(batches))) as ex:
+            for part in ex.map(_fetch_batch, batches):
+                out.update(part)
     return out
 
 
@@ -357,7 +403,7 @@ def fetch_tencent_intraday_profiles(symbols: list[str]) -> dict[str, dict[str, A
 
         tc = f"{prefix}{code6}"
         try:
-            resp = httpx.get(
+            resp = _get_cn_http_client().get(
                 "https://web.ifzq.gtimg.cn/appstock/app/minute/query",
                 params={"code": tc},
                 headers={"User-Agent": EM_PUSH2_HEADERS["User-Agent"]},
