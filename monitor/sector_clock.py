@@ -406,6 +406,11 @@ def compute_dynamic_sector_clock(
         SELECT CAST(dt AS VARCHAR) AS dt,
                COUNT(*) AS total_cnt,
                SUM(CASE WHEN close > pre_c THEN 1 ELSE 0 END) * 100.0 / COUNT(*) AS up_ratio,
+               MEDIAN((close / pre_c - 1.0) * 100.0) AS med_ret,
+               MEDIAN(CASE WHEN starts_with(symbol, '300') OR starts_with(symbol, '301') OR starts_with(symbol, '688')
+                           THEN (close / pre_c - 1.0) * 100.0 END) AS sc_ret,
+               MEDIAN(CASE WHEN NOT (starts_with(symbol, '300') OR starts_with(symbol, '301') OR starts_with(symbol, '688'))
+                           THEN (close / pre_c - 1.0) * 100.0 END) AS main_ret,
                SUM(amount) / 1e8 AS total_amt_yi,
                SUM(CASE WHEN close >= ROUND(pre_c * zt_mult, 2) - 0.005 THEN 1 ELSE 0 END) AS mkt_zt,
                SUM(CASE WHEN close <= ROUND(pre_c * dt_mult, 2) + 0.005 THEN 1 ELSE 0 END) AS mkt_dt
@@ -425,26 +430,165 @@ def compute_dynamic_sector_clock(
 
     mkt_daily = mkt_daily.merge(idx_df, on="dt", how="left").sort_values("dt").reset_index(drop=True)
     mkt_daily["idx_ret"] = mkt_daily["idx_close"].pct_change() * 100.0
+    mkt_daily["idx_ma5"] = mkt_daily["idx_close"].rolling(5).mean()
     mkt_daily["idx_ma20"] = mkt_daily["idx_close"].rolling(20).mean()
     mkt_daily["mkt_dt_3d"] = mkt_daily["mkt_dt"].rolling(3).sum()
+    mkt_daily["up_ratio_3d"] = mkt_daily["up_ratio"].rolling(3).mean()
+
+    # V2.5 第一层：全A等权 + 双创(科创+创业)双锚指数 + 四维自适应连续评分 + 🟠冰点触底蓄势 + 风格风向标
+    mkt_daily["eq_nav"] = (1.0 + mkt_daily["med_ret"].fillna(0.0) / 100.0).cumprod() * 1000.0
+    mkt_daily["eq_ma5"] = mkt_daily["eq_nav"].rolling(5, min_periods=3).mean()
+    mkt_daily["eq_ma20"] = mkt_daily["eq_nav"].rolling(20, min_periods=10).mean()
+    mkt_daily["eq_slope5"] = (mkt_daily["eq_ma20"] / mkt_daily["eq_ma20"].shift(5) - 1.0) * 100.0
+
+    mkt_daily["sc_nav"] = (1.0 + mkt_daily["sc_ret"].fillna(0.0) / 100.0).cumprod() * 1000.0
+    mkt_daily["sc_ma5"] = mkt_daily["sc_nav"].rolling(5, min_periods=3).mean()
+    mkt_daily["sc_ma20"] = mkt_daily["sc_nav"].rolling(20, min_periods=10).mean()
+    mkt_daily["sc_slope5"] = (mkt_daily["sc_ma20"] / mkt_daily["sc_ma20"].shift(5) - 1.0) * 100.0
+
+    mkt_daily["main_nav"] = (1.0 + mkt_daily["main_ret"].fillna(0.0) / 100.0).cumprod() * 1000.0
+    mkt_daily["sc_ret_5d"] = (mkt_daily["sc_nav"] / mkt_daily["sc_nav"].shift(5) - 1.0) * 100.0
+    mkt_daily["main_ret_5d"] = (mkt_daily["main_nav"] / mkt_daily["main_nav"].shift(5) - 1.0) * 100.0
+
+    mkt_daily["amt_ma20"] = mkt_daily["total_amt_yi"].rolling(20, min_periods=5).mean()
+    mkt_daily["amt_ratio"] = mkt_daily["total_amt_yi"] / mkt_daily["amt_ma20"].clip(lower=1.0)
+
+    dt_vals = mkt_daily["mkt_dt"].values
+    dt_rank60_list = [float((dt_vals[max(0, i - 59) : i + 1] <= dt_vals[i]).mean()) for i in range(len(dt_vals))]
+    mkt_daily["dt_rank60"] = dt_rank60_list
+
+    v25_scores: list[float] = []
+    v25_parts: list[dict[str, float]] = []
+    for row in mkt_daily.to_dict(orient="records"):
+        if pd.isna(row["eq_ma20"]) or row["eq_ma20"] <= 0:
+            v25_scores.append(50.0)
+            v25_parts.append({"trend": 15.0, "vp": 12.5, "breadth": 12.5, "risk": 10.0})
+            continue
+        # 1. 趋势结构(30分) = 全A等权(18分) + 双创进攻(12分)
+        eq_bias = (row["eq_nav"] / row["eq_ma20"] - 1.0) * 100.0
+        eq_slp = float(row["eq_slope5"] or 0.0)
+        eq_sc = (
+            float(np.clip((eq_bias + 4.0) / 8.0, 0.0, 1.0)) * 8.5
+            + float(np.clip((eq_slp + 2.0) / 4.0, 0.0, 1.0)) * 6.0
+            + (3.5 if row["eq_nav"] >= row["eq_ma5"] >= row["eq_ma20"] else (1.8 if row["eq_nav"] >= row["eq_ma20"] else 0.0))
+        )
+        sc_ma20 = float(row["sc_ma20"] or row["sc_nav"])
+        sc_bias = (row["sc_nav"] / sc_ma20 - 1.0) * 100.0 if sc_ma20 > 0 else 0.0
+        sc_slp = float(row["sc_slope5"] or 0.0)
+        sc_sc = (
+            float(np.clip((sc_bias + 5.0) / 10.0, 0.0, 1.0)) * 5.5
+            + float(np.clip((sc_slp + 2.5) / 5.0, 0.0, 1.0)) * 4.0
+            + (2.5 if row["sc_nav"] >= row["sc_ma5"] >= sc_ma20 else (1.2 if row["sc_nav"] >= sc_ma20 else 0.0))
+        )
+        trend_sc = round(eq_sc + sc_sc, 1)
+
+        # 2. 量能与量价配合(25分)
+        ar = float(row["amt_ratio"] or 1.0)
+        med = float(row["med_ret"] or 0.0)
+        if med >= 0.3:
+            vp_sc = float(np.clip(14.0 + (ar - 0.75) * 20.0, 12.0, 25.0))
+        elif med <= -0.3:
+            base_dn = float(np.clip(12.0 - (ar - 0.75) * 22.0, 0.0, 13.0))
+            depth_pen = float(np.clip((-med - 0.5) * 3.0, 0.0, 8.0))
+            vp_sc = max(0.0, base_dn - depth_pen)
+        else:
+            vp_sc = float(np.clip(13.0 + (ar - 0.90) * 8.0, 10.0, 18.0))
+        vp_sc = round(vp_sc, 1)
+
+        # 3. 市场广度与赚钱效应(25分)
+        up_now = float(row["up_ratio"])
+        up_3 = float(row["up_ratio_3d"]) if pd.notna(row["up_ratio_3d"]) else up_now
+        breadth_sc = round(float(np.clip((up_now * 0.7 + up_3 * 0.3) / 100.0, 0.0, 1.0)) * 25.0, 1)
+
+        # 4. 自适应风险(20分)
+        zt_c, dt_c = int(row["mkt_zt"]), int(row["mkt_dt"])
+        zt_ratio = zt_c / (zt_c + dt_c) if (zt_c + dt_c) > 0 else 0.5
+        dt_safe = 1.0 - float(row["dt_rank60"])
+        risk_sc = round((zt_ratio * 0.65 + dt_safe * 0.35) * 20.0, 1)
+
+        tot = round(trend_sc + vp_sc + breadth_sc + risk_sc, 1)
+        v25_scores.append(tot)
+        v25_parts.append({"trend": trend_sc, "vp": vp_sc, "breadth": breadth_sc, "risk": risk_sc})
+
+    mkt_daily["v25_score"] = v25_scores
+    mkt_daily["low_cnt_5d"] = (mkt_daily["v25_score"] < 35.0).astype(int).rolling(5, min_periods=1).sum()
+    mkt_daily["dt_peak_4d"] = mkt_daily["mkt_dt"].rolling(4, min_periods=1).max()
 
     latest_dt = str(mkt_daily["dt"].iloc[-1])
     last_mkt = mkt_daily.iloc[-1]
+    last_parts = v25_parts[-1]
+    mkt_score = float(last_mkt["v25_score"])
     mkt_dt_today = int(last_mkt["mkt_dt"])
     mkt_dt_3d = int(last_mkt["mkt_dt_3d"]) if pd.notna(last_mkt["mkt_dt_3d"]) else mkt_dt_today
     mkt_zt_today = int(last_mkt["mkt_zt"])
     total_amt_yi = float(last_mkt["total_amt_yi"])
+    amt_ratio_today = round(float(last_mkt["amt_ratio"] or 1.0), 2)
     up_ratio = float(last_mkt["up_ratio"])
-    idx_above_ma20 = bool(pd.notna(last_mkt["idx_ma20"]) and last_mkt["idx_close"] >= last_mkt["idx_ma20"])
+    eq_above_ma20 = bool(pd.notna(last_mkt["eq_ma20"]) and last_mkt["eq_nav"] >= last_mkt["eq_ma20"])
+    sc_above_ma20 = bool(pd.notna(last_mkt["sc_ma20"]) and last_mkt["sc_nav"] >= last_mkt["sc_ma20"])
+    idx_above_ma20 = eq_above_ma20
 
-    # 系统性跌停潮深空间锁（11月实战验证：3日跌停>=90且当日>=25）
+    # 系统性跌停潮深空间锁（3日跌停>=90且当日>=25）
     crash_wave_lock = bool(mkt_dt_3d >= 90 and mkt_dt_today >= 25)
 
+    # 🟠 冰点触底蓄势检测（连续低分 + 地量 / 跌停衰减 / 极端情绪冰点）
+    low5 = int(last_mkt["low_cnt_5d"])
+    dt_pk4 = float(last_mkt["dt_peak_4d"] or 0.0)
+    bot_reasons: list[str] = []
+    if low5 >= 3 and mkt_score < 38.0:
+        if amt_ratio_today <= 0.88:
+            bot_reasons.append(f"地量({amt_ratio_today:.2f}x)")
+        if dt_pk4 >= 20 and mkt_dt_today <= dt_pk4 * 0.65:
+            bot_reasons.append(f"跌停衰减({mkt_dt_today}/{int(dt_pk4)})")
+        if up_ratio <= 15.0:
+            bot_reasons.append(f"极端冰点(涨{up_ratio:.1f}%)")
+    bottom_ready = bool(len(bot_reasons) >= 1)
+    bottom_reason = "+".join(bot_reasons)
+
+    # 风格风向标（双创近5日相对主板超额 + 双创趋势）
+    sc_excess_5d = round(float((last_mkt["sc_ret_5d"] or 0.0) - (last_mkt["main_ret_5d"] or 0.0)), 2)
+    if sc_excess_5d >= 1.5 and sc_above_ma20:
+        style_compass = "🚀 进攻成长风（优先双创/科技主线）"
+    elif sc_excess_5d <= -1.5 or (not sc_above_ma20 and not eq_above_ma20):
+        style_compass = "🛡️ 防御避险风（优先红利/消费/稀土/黄金/电力，慎接科技飞刀）"
+    else:
+        style_compass = "🔄 均衡轮动风（按涨停密度与主线强度自然排序）"
+
+    # V2.5 连续总分 → 仓位基调映射（辅以 🟠 冰点触底蓄势提示）
+    if mkt_score < 35.0:
+        allowed_slots = 0
+        if bottom_ready:
+            gate_label = f"🟠 冰点触底蓄势({mkt_score:.1f}分 · 0仓基调/盯盘中修复)"
+            gate_reason = (
+                f"连续低分({low5}/5天)且出现触底信号[{bottom_reason}]：默认防守不抢跑，"
+                f"但次日早盘若放量普涨>60%且主线硬封板，可破例试探1~2仓"
+            )
+        else:
+            gate_label = f"🔴 防守关闸({mkt_score:.1f}分 · 0仓基调)"
+            gate_reason = (
+                f"趋势{last_parts['trend']}/30 · 量价{last_parts['vp']}/25(量比{amt_ratio_today}x) · "
+                f"广度{last_parts['breadth']}/25(涨{up_ratio:.1f}%) · 风险{last_parts['risk']}/20(跌停{mkt_dt_today})，严控空仓"
+            )
+    elif mkt_score < 60.0:
+        allowed_slots = 2
+        gate_label = f"🟡 震荡防守({mkt_score:.1f}分 · 限2仓)"
+        gate_reason = (
+            f"趋势{last_parts['trend']}/30 · 量价{last_parts['vp']}/25(量比{amt_ratio_today}x) · "
+            f"广度{last_parts['breadth']}/25(涨{up_ratio:.1f}%) · 风险{last_parts['risk']}/20，半仓精选3B大中军"
+        )
+    else:
+        allowed_slots = 4
+        gate_label = f"🟢 顺势进攻({mkt_score:.1f}分 · 满4仓)"
+        gate_reason = (
+            f"趋势{last_parts['trend']}/30 · 量价{last_parts['vp']}/25(量比{amt_ratio_today}x) · "
+            f"广度{last_parts['breadth']}/25(涨{up_ratio:.1f}%) · 风险{last_parts['risk']}/20，大中军为主力正常进攻"
+        )
+
     # 市场阶段判定与周期系数
-    if crash_wave_lock or (mkt_dt_today >= 30 and mkt_zt_today < 45):
+    if mkt_score < 35.0 or crash_wave_lock:
         market_regime = "冰点/退潮"
         regime_mult = 1.35
-    elif idx_above_ma20 and mkt_zt_today >= 65 and mkt_dt_today <= 15:
+    elif mkt_score >= 65.0 and mkt_zt_today >= 65 and mkt_dt_today <= 15:
         market_regime = "主升强势"
         regime_mult = 0.75
     else:
@@ -454,6 +598,7 @@ def compute_dynamic_sector_clock(
     # 3. 历史周期标定 + 逐主线计算动态时钟
     cycle_params = _calibrate_theme_cycle_params(sec_daily)
     mkt_lookup = mkt_daily.set_index("dt")[["total_amt_yi", "idx_ret"]]
+    theme_stock_counts = theme_df.groupby("theme")["symbol"].nunique().to_dict()
 
     theme_rows = []
     for th in STANDARD_THEMES:
@@ -477,8 +622,10 @@ def compute_dynamic_sector_clock(
         dd_abs = abs(min(0.0, dd_pct))
         vol_vs_peak = round(float(cur["sec_amt_yi"]) / peak_amt, 2) if peak_amt > 0 else 1.0
 
-        # 近期活跃度（10 日累计涨停 & 10 日收益）
+        # 近期活跃度（10 日累计涨停、涨停密度 & 10 日收益）
         zt_10d = int(g["zt_cnt"].tail(10).sum())
+        stk_cnt = max(1, int(theme_stock_counts.get(th, 50)))
+        zt_density_10d = round(zt_10d / stk_cnt * 100.0, 2)
         zt_today = int(cur["zt_cnt"])
         zb_today = int(cur["zb_cnt"])
         zb_rate_today = round(zb_today / (zt_today + zb_today) * 100.0, 1) if (zt_today + zb_today) > 0 else 0.0
@@ -529,7 +676,7 @@ def compute_dynamic_sector_clock(
             action_hint = "右侧跟随/双放量三浪(3B)/早盘共振(2)"
         elif dim_score == 4 and is_active:
             stage = "💎4维左侧共振"
-            action_hint = "尾盘左侧加仓档(3A · 1.3~1.5x)"
+            action_hint = "尾盘左侧试错档(3A · 0.5x，主力留给3B)"
         elif crash_wave_lock and dd_days >= 2 and dd_abs >= 3.5 and dim_score < 4:
             stage = "🔒跌停潮锁定"
             action_hint = "浅回调禁抄底(等待深空间≥14%)"
@@ -546,8 +693,10 @@ def compute_dynamic_sector_clock(
         theme_rows.append({
             "主线板块": th,
             "活跃": "✅" if is_active else "—",
+            "高弹性活跃": "—",  # 下面按 16 主线横向涨停密度/涨幅排名回填
             "阶段判定": stage,
             "10日涨停": zt_10d,
+            "涨停密度(%)": zt_density_10d,
             "今日涨停": zt_today,
             "炸板率(%)": zb_rate_today,
             "今日涨跌(%)": round(float(cur["sec_ret"]), 2),
@@ -561,6 +710,9 @@ def compute_dynamic_sector_clock(
             "策略动作建议": action_hint,
             # 内部计算字段
             "_is_active": is_active,
+            "_is_elastic_active": False,
+            "_zt_density_10d": zt_density_10d,
+            "_ret_10d": ret_10d,
             "_dim_score": dim_score,
             "_dd_days": dd_days,
             "_dd_pct": dd_pct,
@@ -573,10 +725,18 @@ def compute_dynamic_sector_clock(
             "_seesaw": seesaw_tag,
         })
 
-    clock_df = pd.DataFrame(theme_rows).sort_values(
-        by=["_is_active", "_dim_score", "_zt_10d", "_zt_today"],
-        ascending=[False, False, False, False],
-    ).reset_index(drop=True)
+    clock_df = pd.DataFrame(theme_rows)
+    if not clock_df.empty:
+        # V2.3 P0-2 分轨主线：高弹性严格按涨停密度 Top5(≥3.5%) 或 10日涨幅 Top5(≥1.5%)，剔除大板块伪活跃
+        dens_rank = clock_df["_zt_density_10d"].rank(ascending=False, method="min")
+        ret10_rank = clock_df["_ret_10d"].rank(ascending=False, method="min")
+        el_act = ((dens_rank <= 5) & (clock_df["_zt_density_10d"] >= 3.5)) | ((ret10_rank <= 5) & (clock_df["_ret_10d"] >= 1.5))
+        clock_df["_is_elastic_active"] = el_act
+        clock_df["高弹性活跃"] = np.where(el_act, "🔥", "—")
+        clock_df = clock_df.sort_values(
+            by=["_is_active", "_is_elastic_active", "_dim_score", "_zt_density_10d"],
+            ascending=[False, False, False, False],
+        ).reset_index(drop=True)
 
     result = {
         "ok": True,
@@ -584,13 +744,24 @@ def compute_dynamic_sector_clock(
         "market_regime": market_regime,
         "regime_mult": regime_mult,
         "crash_wave_lock": crash_wave_lock,
+        "mkt_score": mkt_score,
+        "mkt_score_breakdown": last_parts,
+        "bottom_ready": bottom_ready,
+        "bottom_reason": bottom_reason,
+        "style_compass": style_compass,
+        "sc_excess_5d": sc_excess_5d,
+        "allowed_slots": allowed_slots,
+        "gate_label": gate_label,
+        "gate_reason": gate_reason,
         "market_summary": {
             "mkt_zt": mkt_zt_today,
             "mkt_dt": mkt_dt_today,
             "mkt_dt_3d": mkt_dt_3d,
             "up_ratio": round(up_ratio, 1),
             "total_amt_yi": round(total_amt_yi, 0),
+            "amt_ratio_20": amt_ratio_today,
             "idx_above_ma20": idx_above_ma20,
+            "sc_above_ma20": sc_above_ma20,
         },
         "clock_df": clock_df,
     }
@@ -598,6 +769,110 @@ def compute_dynamic_sector_clock(
         _CLOCK_CACHE["ts"] = now_ts
         _CLOCK_CACHE["data"] = result
     return result
+
+
+def overlay_live_market_clock(clock: dict[str, Any]) -> dict[str, Any]:
+    """0 积分盘中/盘后实时校准第一层大盘基调、双创风格与实时热板（彻底告别横幅停在旧湖日期）."""
+    if not clock or not clock.get("ok"):
+        return clock
+    out = dict(clock)
+    try:
+        etfs = {
+            "510300.SH": "沪深300",
+            "512100.SH": "中证1000",
+            "588000.SH": "科创50",
+            "159915.SZ": "创业板",
+        }
+        snaps = fetch_tencent_realtime_snapshots(list(etfs.keys()))
+        pools = fetch_shortline_pools()
+
+        def _pct(sym: str) -> tuple[float, float]:
+            s = snaps.get(sym, {})
+            now, pre, avg = float(s.get("Now", 0) or 0), float(s.get("LastClose", 0) or 0), float(s.get("Average", 0) or 0)
+            p = round((now / pre - 1.0) * 100.0, 2) if (now > 0 and pre > 0) else 0.0
+            va = round((now / avg - 1.0) * 100.0, 2) if (now > 0 and avg > 0) else 0.0
+            return p, va
+
+        p300, va300 = _pct("510300.SH")
+        p1000, va1000 = _pct("512100.SH")
+        p588, va588 = _pct("588000.SH")
+        p159, va159 = _pct("159915.SZ")
+        sc_pct = round((p588 + p159) / 2.0, 2)
+        sc_vs_300 = round(sc_pct - p300, 2)
+
+        zt_live = int(pools.get("zt_cnt", 0)) if pools.get("ok") else 0
+        zb_live = int(pools.get("zb_cnt", 0)) if pools.get("ok") else 0
+        dt_live = int(pools.get("dt_cnt", 0)) if pools.get("ok") else 0
+        seal_live = float(pools.get("seal_rate", 0.0)) if pools.get("ok") else 0.0
+        live_date = str(pools.get("trade_date") or datetime.now().strftime("%Y-%m-%d"))
+        live_top_inds = [f"{k}({v}板)" for k, v in (pools.get("top_industries") or [])[:3]]
+
+        now_dt = datetime.now()
+        hhmm = int(now_dt.strftime("%H%M"))
+        is_morning = 925 <= hhmm <= 1130
+        is_afternoon = 1300 <= hhmm <= 1500
+        phase_tag = "🌅早盘实时" if is_morning else ("🌇午盘/尾盘实时" if is_afternoon else f"📋最新收盘({live_date})")
+
+        # 基于实时盘口 + 涨跌停情绪动态校准当日评分（0~100）
+        base_sc = float(clock.get("mkt_score", 50.0) or 50.0)
+        zt_ratio_live = zt_live / (zt_live + dt_live) if (zt_live + dt_live) > 0 else 0.5
+        # 实时涨跌与情绪偏移量（-28 ~ +28 分平滑调节）
+        idx_drive = float(np.clip((p1000 * 0.5 + sc_pct * 0.3 + p300 * 0.2) * 8.0, -20.0, 20.0))
+        mood_drive = float(np.clip((zt_ratio_live - 0.55) * 35.0, -18.0, 15.0))
+        live_score = round(float(np.clip(base_sc * 0.45 + 50.0 * 0.55 + idx_drive + mood_drive, 0.0, 100.0)), 1)
+
+        # 早盘实时否决 / 冰点修复识别
+        live_veto = bool((p1000 <= -1.0 or sc_pct <= -1.2) and dt_live >= 15)
+        live_rebound = bool(p1000 >= 0.5 and va1000 >= 0.0 and zt_live >= 25 and dt_live <= 8)
+
+        if live_veto or live_score < 35.0:
+            live_slots = 0
+            if clock.get("bottom_ready") and not live_veto:
+                live_gate = f"🟠 {live_score:.0f}分·冰点蓄势"
+            elif is_morning and live_veto:
+                live_gate = f"⛔ {live_score:.0f}分·早盘否决"
+            else:
+                live_gate = f"🔴 {live_score:.0f}分·0仓关闸"
+        elif live_score < 60.0:
+            live_slots = 2
+            live_gate = f"⚡ {live_score:.0f}分·修复试探" if (is_morning and live_rebound) else f"🟡 {live_score:.0f}分·限2仓"
+        else:
+            live_slots = 4
+            live_gate = f"🟢 {live_score:.0f}分·满4仓"
+
+        # 实时双创风格风向标
+        if sc_vs_300 >= 0.6 and sc_pct > 0:
+            live_style = "🚀 进攻成长风"
+        elif sc_vs_300 <= -0.6 or sc_pct <= -1.2:
+            live_style = "🛡️ 防御避险风"
+        else:
+            live_style = "🔄 均衡轮动风"
+
+        out["live_overlay"] = {
+            "phase_tag": phase_tag,
+            "captured_at": now_dt.strftime("%H:%M:%S"),
+            "live_date": live_date,
+            "live_score": live_score,
+            "live_slots": live_slots,
+            "live_gate": live_gate,
+            "live_style": live_style,
+            "sc_vs_300": sc_vs_300,
+            "p300": p300,
+            "p1000": p1000,
+            "sc_pct": sc_pct,
+            "zt_live": zt_live,
+            "zb_live": zb_live,
+            "dt_live": dt_live,
+            "seal_live": seal_live,
+            "live_top_inds": live_top_inds,
+            "detail": (
+                f"{phase_tag}({now_dt.strftime('%H:%M:%S')}) | 沪深300 {p300:+.2f}% · 中证1000 {p1000:+.2f}% · 双创 {sc_pct:+.2f}% "
+                f"| 涨停 {zt_live} / 炸板 {zb_live} / 跌停 {dt_live}（封板率 {seal_live:.0f}%）"
+            ),
+        }
+    except Exception:
+        pass
+    return out
 
 
 def _load_co_zt_partners(con: duckdb.DuckDBPyConnection, globs: dict[str, str], leader_syms: list[str]) -> dict[str, tuple[str, int]]:
@@ -658,13 +933,64 @@ def run_three_scenarios_scanner(
 
     clock_df: pd.DataFrame = clock["clock_df"]
     active_themes = set(clock_df[clock_df["_is_active"]]["主线板块"].tolist())
+    elastic_themes = set(clock_df[clock_df["_is_elastic_active"]]["主线板块"].tolist())
     left_4d_themes = set(clock_df[(clock_df["_is_active"]) & (clock_df["_dim_score"] == 4)]["主线板块"].tolist())
     theme_info_map = {r["主线板块"]: r for r in clock_df.to_dict(orient="records")}
 
-    theme_df = build_standard_theme_map()
-    theme_df = theme_df[theme_df["theme"].isin(active_themes)].copy()
+    # 第三层硬红线：仅选沪深主板 10cm（彻底排除北交所 .BJ、创业板 300/301、科创板 688）
+    full_theme_df = build_standard_theme_map()
+    full_theme_df = full_theme_df[
+        (~full_theme_df["symbol"].str.startswith(("300", "301", "688")))
+        & (~full_theme_df["symbol"].str.endswith(".BJ"))
+    ].copy()
+    if full_theme_df.empty:
+        return {"ok": True, "clock": clock, "df": pd.DataFrame(), "scene_counts": {}}
+
+    # 第 2 层提前拉取实时涨停/炸板池：打破“昨天不是老主线就被过滤”的限制，今天早盘突发强板块也能第一时间纳入！
+    pools = fetch_shortline_pools()
+    live_zt_by_theme: dict[str, list[str]] = {}
+    live_zb_by_theme: dict[str, int] = {}
+    all_sym_to_theme = dict(zip(full_theme_df["symbol"], full_theme_df["theme"]))
+    live_leader_syms: list[str] = []
+
+    if pools.get("ok"):
+        for item in (pools.get("zt_items") or pools.get("zt_list") or []):
+            c6 = str(item.get("c", "")).strip()
+            if len(c6) == 6:
+                s_full = f"{c6}.SH" if c6.startswith("6") else f"{c6}.SZ"
+                th = all_sym_to_theme.get(s_full)
+                if th:
+                    live_zt_by_theme.setdefault(th, []).append(s_full)
+                    live_leader_syms.append(s_full)
+        for item in (pools.get("zb_items") or pools.get("zb_list") or []):
+            c6 = str(item.get("c", "")).strip()
+            if len(c6) == 6:
+                s_full = f"{c6}.SH" if c6.startswith("6") else f"{c6}.SZ"
+                th = all_sym_to_theme.get(s_full)
+                if th:
+                    live_zb_by_theme[th] = live_zb_by_theme.get(th, 0) + 1
+
+    # 判定当天实时强板（封板 >= 2 且炸板率 < 35%，不限是否昨日老主线）
+    hot_s2_themes: dict[str, dict[str, Any]] = {}
+    for th, zt_l in live_zt_by_theme.items():
+        zb_c = live_zb_by_theme.get(th, 0)
+        if len(zt_l) >= 2:
+            zbr = round(zb_c / (len(zt_l) + zb_c) * 100.0, 1)
+            if zbr < 35.0:
+                hot_s2_themes[th] = {"zt_cnt": len(zt_l), "zb_rate": zbr, "leaders": zt_l}
+    # 若实时池为空（收盘后/周末），用本地最新日线涨停数兜底
+    if not hot_s2_themes:
+        for th in active_themes:
+            ti = theme_info_map.get(th, {})
+            if ti.get("_zt_today", 0) >= 3 and ti.get("_zb_rate", 100) < 35.0:
+                hot_s2_themes[th] = {"zt_cnt": ti["_zt_today"], "zb_rate": ti["_zb_rate"], "leaders": []}
+
+    target_themes = active_themes | elastic_themes | set(hot_s2_themes.keys())
+    theme_df = full_theme_df[full_theme_df["theme"].isin(target_themes)].copy()
     if theme_df.empty:
         return {"ok": True, "clock": clock, "df": pd.DataFrame(), "scene_counts": {}}
+
+    sym_to_name = dict(zip(theme_df["symbol"], theme_df["name"]))
 
     globs = _lake_globs()
     con = duckdb.connect()
@@ -687,7 +1013,7 @@ def run_three_scenarios_scanner(
     except Exception:
         pass
 
-    # 拉取活跃主线近 90 天历史个股日线（严格限定 trade_date < CURRENT_DATE，杜绝盘后同步当日数据混入昨日特征）
+    # 拉取目标板块（活跃主线 + 当天突发热板）近 100 天历史个股日线
     bars = con.execute(f"""
         SELECT d.symbol, tm.name, tm.theme, CAST(d.trade_date AS VARCHAR) AS dt,
                CAST(d.open AS DOUBLE) AS open, CAST(d.high AS DOUBLE) AS high,
@@ -705,47 +1031,6 @@ def run_three_scenarios_scanner(
     if bars.empty:
         return {"ok": True, "clock": clock, "df": pd.DataFrame(), "scene_counts": {}}
 
-    # 实时涨停/炸板池（用于场景 2 早盘实时板块异动共振）
-    pools = fetch_shortline_pools()
-    live_zt_by_theme: dict[str, list[str]] = {}
-    live_zb_by_theme: dict[str, int] = {}
-    sym_to_theme = dict(zip(theme_df["symbol"], theme_df["theme"]))
-    sym_to_name = dict(zip(theme_df["symbol"], theme_df["name"]))
-    live_leader_syms: list[str] = []
-
-    if pools.get("ok"):
-        for item in pools.get("zt_list") or []:
-            c6 = str(item.get("c", "")).strip()
-            if len(c6) == 6:
-                s_full = f"{c6}.SH" if c6.startswith("6") else f"{c6}.SZ"
-                th = sym_to_theme.get(s_full)
-                if th:
-                    live_zt_by_theme.setdefault(th, []).append(s_full)
-                    live_leader_syms.append(s_full)
-        for item in pools.get("zb_list") or []:
-            c6 = str(item.get("c", "")).strip()
-            if len(c6) == 6:
-                s_full = f"{c6}.SH" if c6.startswith("6") else f"{c6}.SZ"
-                th = sym_to_theme.get(s_full)
-                if th:
-                    live_zb_by_theme[th] = live_zb_by_theme.get(th, 0) + 1
-
-    # 判定当前异动共振主线（实时涨停>=2 且炸板率<35%；非交易时段自动回退到最新交易日涨停池）
-    hot_s2_themes: dict[str, dict[str, Any]] = {}
-    for th in active_themes:
-        zt_l = live_zt_by_theme.get(th, [])
-        zb_c = live_zb_by_theme.get(th, 0)
-        if len(zt_l) >= 2:
-            zbr = round(zb_c / (len(zt_l) + zb_c) * 100.0, 1)
-            if zbr < 35.0:
-                hot_s2_themes[th] = {"zt_cnt": len(zt_l), "zb_rate": zbr, "leaders": zt_l}
-    # 若实时池为空（收盘后/周末），用本地最新日线涨停数兜底演示
-    if not hot_s2_themes:
-        for th in active_themes:
-            ti = theme_info_map.get(th, {})
-            if ti.get("_zt_today", 0) >= 3 and ti.get("_zb_rate", 100) < 35.0:
-                hot_s2_themes[th] = {"zt_cnt": ti["_zt_today"], "zb_rate": ti["_zb_rate"], "leaders": []}
-
     co_partner_map = _load_co_zt_partners(con, globs, live_leader_syms) if live_leader_syms else {}
 
     # 计算每只股票历史技术特征（严格基于本地已收盘 K 线）
@@ -757,17 +1042,23 @@ def run_three_scenarios_scanner(
     zombie_floor_yi = max(0.50, round(0.80 * mkt_liq_scale, 2))
     dyn_right_liq_yi = max(0.90, round(1.50 * mkt_liq_scale, 2))
     dyn_left_hist_yi = max(0.60, round(1.00 * mkt_liq_scale, 2))
+    dyn_core_yi = max(5.0, round(8.0 * mkt_liq_scale, 2))  # 第五层：自适应大中军门槛线
+    mkt_score_cur = float(clock.get("mkt_score", 50.0) or 50.0)
+    # 随第一层大盘总分动态伸缩过热容忍度（绿灯进攻期放宽，防守期收紧）
+    heat_mult = 1.20 if mkt_score_cur >= 60.0 else (0.85 if mkt_score_cur < 35.0 else 1.00)
     candidates: list[dict[str, Any]] = []
 
     for sym, g in bars.groupby("symbol", sort=False):
         if sym in exclude_set or sym in unlock_syms or len(g) < 30:
+            continue
+        if sym.startswith(("300", "301", "688")) or sym.endswith(".BJ"):
             continue
         o = g["open"].values
         c = g["close"].values
         h = g["high"].values
         l = g["low"].values
         a = g["amount"].values
-        if c[-1] < 4.0 or c[-1] > 120.0:
+        if c[-1] < 4.0 or c[-1] > 100.0:
             continue
 
         avg_amt5_yi = float(np.mean(a[-5:]) / 1e8)
@@ -783,8 +1074,12 @@ def run_three_scenarios_scanner(
         ma20 = float(np.mean(c[-20:]))
         ma60 = float(np.mean(c[-60:])) if len(c) >= 60 else float(np.mean(c))
         ret20 = (c[-1] / c[-21] - 1.0) * 100.0 if len(c) >= 21 else 0.0
+        ret60 = (c[-1] / c[-61] - 1.0) * 100.0 if len(c) >= 61 else ret20
         ret5 = (c[-1] / c[-6] - 1.0) * 100.0 if len(c) >= 6 else 0.0
         hi60, lo60 = (float(np.max(h[-60:])), float(np.min(l[-60:]))) if len(h) >= 60 else (float(np.max(h)), float(np.min(l)))
+        hi20 = float(np.max(h[-20:])) if len(h) >= 20 else float(np.max(h))
+        dd_from_hi60 = (c[-1] / hi60 - 1.0) * 100.0 if hi60 > 0 else 0.0
+        dd_from_hi20 = (c[-1] / hi20 - 1.0) * 100.0 if hi20 > 0 else 0.0
         pos60 = (c[-1] - lo60) / (hi60 - lo60) * 100.0 if hi60 > lo60 else 50.0
 
         # RSI6
@@ -796,14 +1091,33 @@ def run_three_scenarios_scanner(
         # 排雷6：空头瀑布排列（仅左侧4维超跌豁免）
         is_bear_knife = (ma5 < ma10 < ma20) and (c[-1] < ma5) and (rsi6 > 20.0)
 
-        # 轨道 B 妖股特征 & 近 60 日涨停基因（高弹性双榜核心因子，严格只用历史收盘）
+        # 轨道 B 妖股特征 & 第 1 层活跃基因底座特征（近期涨停 / 放量中大阳 / 5日明显放量）
         is_10cm = not sym.startswith(("300", "301", "688"))
         zt_mult = 1.10 if is_10cm else 1.20
         prev_ret = (c[-1] / c[-2] - 1.0) * 100.0 if len(c) >= 2 else 0.0
         zt_flags = [(c[k - 1] > 0 and c[k] >= round(c[k - 1] * 1.10, 2) - 0.005) for k in range(len(c) - 5, len(c))]
         zt_5d = sum(zt_flags)
+        zt_20_start = max(1, len(c) - 20)
+        zt_20d = sum(1 for k in range(zt_20_start, len(c)) if c[k - 1] > 0 and c[k] >= round(c[k - 1] * zt_mult, 2) - 0.005)
         zt_60_start = max(1, len(c) - 60)
         zt_60d = sum(1 for k in range(zt_60_start, len(c)) if c[k - 1] > 0 and c[k] >= round(c[k - 1] * zt_mult, 2) - 0.005)
+        avg_amt20_raw = float(np.mean(a[-21:-1])) if len(a) >= 21 else float(np.mean(a))
+        vol_atk_15d = 0
+        if avg_amt20_raw > 0:
+            for k in range(max(1, len(c) - 15), len(c)):
+                if c[k - 1] > 0 and (c[k] / c[k - 1] - 1.0) * 100.0 >= 4.5 and c[k] > o[k] and a[k] >= avg_amt20_raw * 1.8:
+                    vol_atk_15d += 1
+        amt_surge_5d = bool(avg_amt20_yi > 0 and avg_amt5_yi >= avg_amt20_yi * 1.45 and ret5 > 0)
+        is_active_gene = bool(zt_20d >= 1 or vol_atk_15d >= 1 or amt_surge_5d)
+        gene_parts: list[str] = []
+        if zt_20d >= 1:
+            gene_parts.append(f"20日{zt_20d}板")
+        if vol_atk_15d >= 1:
+            gene_parts.append(f"放量阳{vol_atk_15d}次")
+        if amt_surge_5d:
+            gene_parts.append(f"5日放量{avg_amt5_yi / avg_amt20_yi:.1f}x")
+        active_gene_tag = ("🔥 " + "·".join(gene_parts)) if gene_parts else "📐 稳健形态"
+        active_gene_score = round(min(zt_20d, 3) * 14.0 + min(vol_atk_15d, 3) * 9.0 + (8.0 if amt_surge_5d else 0.0), 1)
         is_s1a_pre = bool(
             is_10cm
             and ann_vol20 > 80.0
@@ -817,8 +1131,36 @@ def run_three_scenarios_scanner(
             and mkt_dt_prev < 25
         )
 
-        # 轨道 A 通用排雷（年化<=80%，拒绝高位追涨）
-        is_track_a_safe = bool(ann_vol20 <= 80.0 and ret20 <= 28.0 and ret5 <= 16.0)
+        # 第三层 V2.5：区分「真退潮放量破位」vs「强势股缩量良性洗盘二波」
+        soft_risk_pen = 0.0
+        soft_risk_pen_left = 0.0  # 左侧 3A 不惩罚空头排列与超跌
+        soft_risk_tags: list[str] = []
+        if ret20 > 28.0 * heat_mult or ret5 > 16.0 * heat_mult or ann_vol20 > 80.0 * heat_mult:
+            over_ratio = max(ret20 / (28.0 * heat_mult), ret5 / (16.0 * heat_mult), ann_vol20 / (80.0 * heat_mult))
+            hp = min(15.0, (over_ratio - 1.0) * 20.0 + 4.0)
+            soft_risk_pen += hp
+            soft_risk_pen_left += hp * 0.5
+            soft_risk_tags.append(f"⚠️短线偏热(20日{ret20:+.0f}%)")
+
+        # 只有「破 MA20」或「深回撤 <= -18%」或「放量滞涨/派发(vr5_hist>=1.15)」才判真退潮；守 MA20 缩量回踩属良性洗盘不误杀！
+        is_true_fade = bool(
+            ((zt_60d >= 4 and dd_from_hi60 <= -15.0) or (ret60 >= 45.0 and dd_from_hi20 <= -15.0))
+            and (c[-1] < ma20 * 0.99 or vr5_hist >= 1.15 or dd_from_hi60 <= -20.0)
+        )
+        if is_true_fade:
+            fade_pen = min(20.0, abs(min(dd_from_hi60, dd_from_hi20)) * 0.7 + zt_60d * 1.5)
+            soft_risk_pen += fade_pen
+            soft_risk_pen_left += fade_pen * 0.6
+            soft_risk_tags.append(f"⚠️疑似高位退潮(距高{dd_from_hi60:.0f}%)")
+        if (ma5 < ma10 < ma20) and (c[-1] < ma5):
+            soft_risk_pen += 10.0 if rsi6 > 25.0 else 4.0
+            soft_risk_tags.append("⚠️空头弱势")
+        soft_risk_pen = round(min(30.0, soft_risk_pen), 1)
+        soft_risk_pen_left = round(min(20.0, soft_risk_pen_left), 1)
+        soft_risk_tag_str = " ".join(soft_risk_tags) if soft_risk_tags else "✅形态健康"
+
+        # 宽入口：仅阻断极端过热(>55%)或极端瀑布，其余由连续软风险分自然排序
+        is_track_a_open = bool(ret20 <= 55.0 * heat_mult and ret5 <= 28.0)
 
         # 场景 3B 双进攻·二次缩量回踩特征（有效进攻日 = 放量中大阳 OR 缩量/放量涨停板）
         avg_amt20 = float(np.mean(a[-21:-1])) if len(a) >= 21 else float(np.mean(a))
@@ -846,38 +1188,41 @@ def run_three_scenarios_scanner(
         # 左侧冰点绝不拿5日缩量一票否决：只要20日常态活跃或近20日曾放量，缩到地量反而是加分项
         has_left_base = (avg_amt20_yi >= dyn_left_hist_yi) or (peak_amt20_yi >= dyn_left_hist_yi * 2.0)
 
+        # 第四层 V2.5：取消 pos60>=55% 硬锁与过死边界，宽入口进入后按统一连续综合分+K线承接排序
         is_s3b_pre = bool(
-            is_track_a_safe
-            and not is_bear_knife
+            is_track_a_open
             and has_right_liq
             and atk_w1 >= 1 and atk_w2 >= 1 and higher_low
-            and c[-1] >= ma10 * 0.985 and ma20 >= ma60 * 0.98
-            and pos60 >= 55.0
+            and c[-1] >= ma10 * 0.975 and ma20 >= ma60 * 0.96
         )
         is_s3a_pre = bool(
-            is_track_a_safe
+            is_track_a_open
             and th in left_4d_themes
             and has_left_base
-            and not (ma5 < ma10 < ma20 and rsi6 > 35.0)
         )
         is_s2_pre = bool(
-            is_track_a_safe
-            and not is_bear_knife
+            is_track_a_open
             and th in hot_s2_themes
             and has_right_liq
-            and c[-1] >= ma20 * 0.98
+            and c[-1] >= ma20 * 0.97
         )
         is_s1b_pre = bool(
-            is_track_a_safe
-            and not is_bear_knife
+            is_track_a_open
             and has_right_liq
-            and ma10 >= ma20 * 0.99
-            and c[-1] >= ma10 * 0.99
-            and vr5_hist <= 0.85
-            and 45.0 <= pos60 <= 85.0
+            and ma10 >= ma20 * 0.985
+            and c[-1] >= ma10 * 0.98
+            and vr5_hist <= 0.95
         )
 
-        if is_s1a_pre or is_s3b_pre or is_s3a_pre or is_s2_pre or is_s1b_pre:
+        # 活跃基因池专属入口：近20日有涨停/放量攻击的活跃票，只要守MA20缩量回踩即可入活跃池
+        is_active_pullback_pre = bool(
+            is_track_a_open
+            and is_active_gene
+            and has_right_liq
+            and c[-1] >= ma20 * 0.975
+        )
+
+        if is_s1a_pre or is_s3b_pre or is_s3a_pre or is_s2_pre or is_s1b_pre or is_active_pullback_pre:
             candidates.append({
                 "symbol": sym,
                 "name": str(g["name"].iloc[-1]),
@@ -892,18 +1237,28 @@ def run_three_scenarios_scanner(
                 "ma10": round(ma10, 2),
                 "ma20": round(ma20, 2),
                 "ret20": round(ret20, 1),
+                "dd_from_hi20": round(dd_from_hi20, 1),
                 "pos60": round(pos60, 1),
                 "prev_ret": round(prev_ret, 2),
                 "zt_5d": int(zt_5d),
+                "zt_20d": int(zt_20d),
                 "zt_60d": int(zt_60d),
+                "vol_atk_15d": int(vol_atk_15d),
+                "is_active_gene": is_active_gene,
+                "active_gene_tag": active_gene_tag,
+                "active_gene_score": active_gene_score,
                 "atk_w1": int(atk_w1),
                 "atk_w2": int(atk_w2),
                 "vr5_hist": round(vr5_hist, 2),
+                "soft_risk_pen": soft_risk_pen,
+                "soft_risk_pen_left": soft_risk_pen_left,
+                "soft_risk_tag": soft_risk_tag_str,
                 "is_s1a_pre": is_s1a_pre,
                 "is_s1b_pre": is_s1b_pre,
                 "is_s2_pre": is_s2_pre,
                 "is_s3a_pre": is_s3a_pre,
                 "is_s3b_pre": is_s3b_pre,
+                "is_active_pullback_pre": is_active_pullback_pre,
             })
 
     if not candidates:
@@ -938,8 +1293,8 @@ def run_three_scenarios_scanner(
         "🌅场景1A·轨道B妖股弱转强": [],
         "🌅场景1B·早盘缩量绿盘低吸": [],
         "⚡场景2·早盘板块共振(控高)": [],
-        "💎场景3A·尾盘左侧4维(加仓档)": [],
-        "🌇场景3B·双放量三浪(支持绿盘)": [],
+        "💎场景3A·尾盘左侧4维(0.5x试错)": [],
+        "🌇场景3B·双放量三浪(主力推荐)": [],
     }
 
     for r in cand_df.to_dict(orient="records"):
@@ -982,10 +1337,20 @@ def run_three_scenarios_scanner(
 
         def _make_row(
             scene: str, pos_hint: str, buy_window: str, def_px: float, tp1_px: float,
-            reason: str, core_score: float, elastic_score: float,
+            reason: str, core_score: float, elastic_score: float, tier_label: str = "",
         ) -> dict[str, Any]:
             zt60 = int(r.get("zt_60d", 0))
+            is_ag = bool(r.get("is_active_gene", False))
+            if not tier_label:
+                if "场景2" in scene:
+                    tier_label = "⚡早盘热板·活跃优先"
+                elif is_ag:
+                    tier_label = "🔥活跃基因池(涨停/放量)"
+                else:
+                    tier_label = "📐策略形态池(趋势/低吸)"
             return {
+                "选股分层": tier_label,
+                "活跃基因": str(r.get("active_gene_tag", "📐 稳健形态")),
                 "买入场景": scene,
                 "风格定位": "",
                 "时序状态": _window_status(buy_window),
@@ -1003,14 +1368,27 @@ def run_three_scenarios_scanner(
                 "建议防守位": round(def_px, 2),
                 "第一止盈位": round(tp1_px, 2),
                 "分时均价": round(avg_p, 2),
+                "形态风险": r.get("soft_risk_tag", "✅形态健康"),
                 "选股理由": reason,
                 "_core_score": core_score,
                 "_elastic_score": elastic_score,
                 "_avg20": float(r["avg_amt20_yi"]),
                 "_zt60": zt60,
+                "_is_active_gene": is_ag,
+                "_active_gene_score": float(r.get("active_gene_score", 0.0)),
             }
 
-        zt60_bonus = min(int(r.get("zt_60d", 0)), 4) * 10.0
+        # V2.5 第五层：统一连续综合打分（量价 + K线承接质量 + 紧凑结构/新鲜涨停基因 - 第三层软风险扣分）
+        hi_p = float(s.get("Max", 0) or now_p)
+        k_support = ((now_p - lo_p) / (hi_p - lo_p)) if (hi_p > lo_p and lo_p > 0) else 0.5
+        # K 线承接分（0~20）：有下影线/尾盘拉回拿高分，光脚阴线收在日内最低点给 0 分
+        k_support_sc = round(k_support * 20.0, 1)
+        soft_pen = float(r.get("soft_risk_pen", 0.0))
+        # 60日涨停基因平滑倒U曲线（1板+8 / 2板+12 / 3板+9 / 4板+4 / ≥5板归0，消除2→3板悬崖且不奖励过热老妖）
+        zt60_val = int(r.get("zt_60d", 0))
+        fresh_zt_bonus = {0: 0.0, 1: 8.0, 2: 12.0, 3: 9.0, 4: 4.0}.get(zt60_val, 0.0)
+        dd20_abs = abs(float(r.get("dd_from_hi20", 0.0)))
+        ret20_clip = max(-10.0, min(15.0, float(r.get("ret20", 0.0))))
 
         # 1A: 轨道B妖股弱转强
         if r["is_s1a_pre"] and (1.0 <= open_pct <= 5.0) and (pct <= 7.5):
@@ -1021,11 +1399,11 @@ def run_three_scenarios_scanner(
                 def_p, now_p * 1.08,
                 f"主板10cm人气妖股(年化{r['ann_vol20']:.0f}%/均额{r['avg_amt5_yi']}亿)：5日{r['zt_5d']}板+T-2涨停+T-1首阴({r['prev_ret']:+.1f}%)守MA5({r['ma5']})，今日高开{open_pct:+.1f}%弱转强（限半仓T+1兑现）",
                 core_score=sc_val,
-                elastic_score=zt60_bonus + open_pct * 3 + r["zt_5d"] * 10,
+                elastic_score=fresh_zt_bonus + open_pct * 3 + r["zt_5d"] * 10,
             ))
 
-        # 2: 早盘板块异动共振（严格卡死 +0.8% ~ +3.2% 控高 + 个股自身温和放量 ≥1.1x 防无量假跟风 + 与大盘红绿脱钩）
-        if r["is_s2_pre"] and (0.8 <= pct <= 3.2) and (vr5 >= 1.10) and (vs_vwap >= -0.3) and (now_p >= r["ma5"] * 0.995):
+        # 2: 早盘板块异动共振（打破老主线限制！当天强板内优先按「活跃基因 + 同涨停搭档」排在最前面）
+        if r["is_s2_pre"] and (0.8 <= pct <= 3.8) and (vr5 >= 1.10) and (vs_vwap >= -0.3) and (now_p >= r["ma5"] * 0.995):
             s2_meta = hot_s2_themes[th]
             partner_note = ""
             partner_bonus = 0.0
@@ -1034,111 +1412,158 @@ def run_three_scenarios_scanner(
                 ld_name = sym_to_name.get(ld_sym, ld_sym)
                 partner_note = f"，且与涨停龙头{ld_name}近2年同涨停{co_cnt}次"
                 partner_bonus = 25.0 + co_cnt * 5.0
+            gene_boost = (24.0 + float(r.get("active_gene_score", 0.0))) if r.get("is_active_gene") else 0.0
             def_p = max(now_p * 0.96, r["ma10"] * 0.995)
             picks_by_scene["⚡场景2·早盘板块共振(控高)"].append(_make_row(
-                "⚡场景2·早盘板块共振(控高)", "标准仓(1.0x)·与大盘脱钩", "09:35~10:15",
+                "⚡场景2·早盘板块共振(控高)", "标准仓(1.0x)·热板活跃优先", "09:35~10:15",
                 def_p, now_p * 1.06,
-                f"主线[{th}]({ti.get('_seesaw','')})异动共振(涨停{s2_meta['zt_cnt']}家/炸板{s2_meta['zb_rate']}%)：未板标的早盘放量抬头({pct:+.1f}%/量比{vr5:.2f}x≥1.1x){partner_note}，20日{r['ret20']:+.1f}%，站稳均价({vs_vwap:+.1f}%)",
-                core_score=partner_bonus + min(r["avg_amt20_yi"], 25.0) * 1.5 + vr5 * 8.0 + (3.5 - abs(pct - 2.0)) * 5,
-                elastic_score=partner_bonus + zt60_bonus + vr5 * 10.0 + (3.5 - abs(pct - 2.0)) * 6,
+                f"实时强板[{th}](涨停{s2_meta['zt_cnt']}家/炸板{s2_meta['zb_rate']}%)：[{r['active_gene_tag']}]早盘放量抬头({pct:+.1f}%/量比{vr5:.2f}x){partner_note}，站稳均价({vs_vwap:+.1f}%)",
+                core_score=gene_boost + partner_bonus + min(r["avg_amt20_yi"], 25.0) * 1.0 + vr5 * 8.0 + (3.8 - abs(pct - 2.2)) * 5 - dd20_abs * 1.0,
+                elastic_score=gene_boost + partner_bonus + fresh_zt_bonus + vr5 * 10.0 + (3.8 - abs(pct - 2.2)) * 6 - dd20_abs * 1.2,
+                tier_label="⚡早盘热板·活跃优先",
             ))
 
-        # 3A: 尾盘左侧 4 维共振（支持缩量小绿盘 -3.5% ~ +1.5%；双榜：大中军稳健 + 高弹性涨停基因）
-        if r["is_s3a_pre"] and (-3.5 <= pct <= 1.5) and (vr5 <= 0.80):
+        # 3A: 尾盘左侧 4 维共振（修复：左侧专门奖励「超跌充分 + 极致地量 + 止跌承接」，不再套用右侧回撤惩罚！）
+        if r["is_s3a_pre"] and (-3.8 <= pct <= 2.0) and (vr5 <= 0.85):
             def_p = min(now_p * 0.97, lo_p * 0.995) if lo_p > 0 else now_p * 0.96
             shrink_vs20 = round(r["avg_amt5_yi"] / r["avg_amt20_yi"], 2) if r["avg_amt20_yi"] > 0 else 1.0
-            core_sc = min(r["avg_amt20_yi"], 25.0) * 1.2 + max(0.0, 1.0 - shrink_vs20) * 18.0 + (1.0 - vr5) * 20.0
-            # 高弹性分：彻底取消大成交额偏心，奖励涨停基因 + 极致缩量 + 低位超跌 + 盘子适中(1.5~8亿)
-            sweet_spot = 8.0 if (1.5 <= r["avg_amt20_yi"] <= 8.0) else 2.0
-            low_pos_bonus = max(0.0, (50.0 - r["pos60"]) * 0.45)
-            elastic_sc = zt60_bonus + max(0.0, 1.0 - shrink_vs20) * 22.0 + (1.0 - vr5) * 25.0 + low_pos_bonus + sweet_spot
-            picks_by_scene["💎场景3A·尾盘左侧4维(加仓档)"].append(_make_row(
-                "💎场景3A·尾盘左侧4维(加仓档)", "加仓档(1.3~1.5x)", "14:45~14:55",
+            oversold_bonus = min(dd20_abs, 30.0) * 0.85
+            left_pen = float(r.get("soft_risk_pen_left", 0.0))
+            core_sc = oversold_bonus + (1.0 - vr5) * 28.0 + max(0.0, 1.0 - shrink_vs20) * 18.0 + k_support_sc + min(r["avg_amt20_yi"], 20.0) * 0.8 - left_pen
+            elastic_sc = oversold_bonus + fresh_zt_bonus + (1.0 - vr5) * 30.0 + max(0.0, 1.0 - shrink_vs20) * 22.0 + k_support_sc - left_pen
+            picks_by_scene["💎场景3A·尾盘左侧4维(0.5x试错)"].append(_make_row(
+                "💎场景3A·尾盘左侧4维(0.5x试错)", "试错档(0.5x)·主力留给3B", "14:45~14:55",
                 def_p, now_p * 1.06,
-                f"主线[{th}]4维左侧共振(调{ti.get('_dd_days',0)}天/{ti.get('_dd_pct',0):+.1f}%/量比峰{ti.get('_vol_vs_peak',0):.2f}x/通过跌停潮锁)：20日均额{r['avg_amt20_yi']}亿缩至5日{r['avg_amt5_yi']}亿地量，60日{r['zt_60d']}涨停，今日止跌(量比{vr5:.2f}x/当日{pct:+.1f}%)",
+                f"主线[{th}]4维左侧共振(调{ti.get('_dd_days',0)}天/{ti.get('_dd_pct',0):+.1f}%)：距20日高已深调-{dd20_abs:.1f}%，20日均额{r['avg_amt20_yi']}亿缩至5日{r['avg_amt5_yi']}亿地量，今日止跌(量比{vr5:.2f}x/承接{k_support*100:.0f}%)",
                 core_score=core_sc,
                 elastic_score=elastic_sc,
             ))
 
-        # 3B: 尾盘右侧 · 双进攻二次缩量回踩（原生支持缩量小绿盘 -3.5% ~ +2.5% + 缩量涨停板计入进攻波）
-        if r["is_s3b_pre"] and (-3.5 <= pct <= 2.5) and (vr5 <= 0.80) and (now_p >= r["ma10"] * 0.985) and (vs_vwap >= -1.5):
+        # 3B: 尾盘右侧 · 双进攻二次缩量回踩（V2.5 宽入口 + K线承接质量 + 软风险透明扣分）
+        if r["is_s3b_pre"] and (-4.2 <= pct <= 3.2) and (vr5 <= 0.92) and (now_p >= r["ma10"] * 0.978) and (vs_vwap >= -2.0):
             def_p = max(now_p * 0.96, r["ma10"] * 0.99)
             green_tag = "缩量绿盘洗盘" if pct < 0 else "缩量小阳蓄势"
-            picks_by_scene["🌇场景3B·双放量三浪(支持绿盘)"].append(_make_row(
-                "🌇场景3B·双放量三浪(支持绿盘)", "标准仓(1.0x)·趋势拿主升", "14:45~14:55",
+            picks_by_scene["🌇场景3B·双放量三浪(主力推荐)"].append(_make_row(
+                "🌇场景3B·双放量三浪(主力推荐)", "主力标准仓(1.0x)·大中军优先", "14:45~14:55",
                 def_p, now_p * 1.06,
-                f"主线[{th}]({ti.get('_stage','')}/10日{ti.get('_zt_10d',0)}涨停)：22日两波进攻试盘({r['atk_w1']}+{r['atk_w2']}次·含涨停板)且底抬高，今日{green_tag}(当日{pct:+.1f}%/量比{vr5:.2f}x)稳守MA10({r['ma10']})，60日位{r['pos60']:.0f}%，博弈三浪主升",
-                core_score=r["pos60"] * 0.8 + (1.0 - vr5) * 25 + min(r["avg_amt20_yi"], 20.0) * 1.2,
-                elastic_score=zt60_bonus + r["pos60"] * 0.6 + (1.0 - vr5) * 28 + (r["atk_w1"] + r["atk_w2"]) * 4,
+                f"主线[{th}]({ti.get('_stage','')}/密度{ti.get('_zt_density_10d',0):.1f}%)：两波进攻({r['atk_w1']}+{r['atk_w2']}次)且底抬高，今日{green_tag}({pct:+.1f}%/量比{vr5:.2f}x/K线承接{k_support*100:.0f}%)守MA10({r['ma10']})",
+                core_score=(1.0 - vr5) * 30.0 + k_support_sc + min(r["avg_amt20_yi"], 20.0) * 1.0 - dd20_abs * 1.2 + ret20_clip * 0.6 - soft_pen,
+                elastic_score=fresh_zt_bonus + (1.0 - vr5) * 30.0 + k_support_sc - dd20_abs * 1.4 - soft_pen,
             ))
 
-        # 1B: 次日早盘缩量绿盘承接低吸（-2.5% ~ -0.3%，缩量守 MA10）
-        if r["is_s1b_pre"] and (-2.5 <= pct <= -0.3) and (vr5 <= 0.80) and (now_p >= r["ma10"] * 0.99) and (vs_vwap >= -1.0):
+        # 1B: 次日早盘缩量绿盘承接低吸（宽入口 + K线承接）
+        if r["is_s1b_pre"] and (-3.0 <= pct <= -0.1) and (vr5 <= 0.90) and (now_p >= r["ma10"] * 0.985) and (vs_vwap >= -1.2):
             def_p = max(now_p * 0.96, r["ma10"] * 0.99)
             picks_by_scene["🌅场景1B·早盘缩量绿盘低吸"].append(_make_row(
                 "🌅场景1B·早盘缩量绿盘低吸", "早盘50%试仓+尾盘50%确认", "09:35~10:30",
                 def_p, now_p * 1.06,
-                f"主线[{th}]多头趋势股：今日小幅绿盘({pct:+.1f}%)缩量回踩(量比{vr5:.2f}x)精准守住MA10({r['ma10']})，分时承接稳健({vs_vwap:+.1f}%)，适合分批低吸",
-                core_score=r["pos60"] * 0.6 + (1.0 - vr5) * 20 + min(r["avg_amt20_yi"], 20.0) * 1.2,
-                elastic_score=zt60_bonus + r["pos60"] * 0.5 + (1.0 - vr5) * 25,
+                f"主线[{th}]多头趋势股：今日小幅绿盘({pct:+.1f}%)缩量回踩(量比{vr5:.2f}x/承接{k_support*100:.0f}%)守住MA10({r['ma10']})，适合分批低吸",
+                core_score=(1.0 - vr5) * 30.0 + k_support_sc + min(r["avg_amt20_yi"], 20.0) * 1.0 - dd20_abs * 1.2 + ret20_clip * 0.6 - soft_pen,
+                elastic_score=fresh_zt_bonus + (1.0 - vr5) * 30.0 + k_support_sc - dd20_abs * 1.4 - soft_pen,
             ))
 
-    # 双榜并行筛选：每场景自动拆分为「一半 🏛️大中军稳健 + 一半 🚀高弹性涨停基因」（不足互相补齐）
+        # 活跃基因池专属兜底：近期有过涨停或明显放量攻击的主线股，今日缩量回踩守MA20
+        if (
+            r.get("is_active_pullback_pre")
+            and not r["is_s3b_pre"]
+            and (-4.0 <= pct <= 3.0)
+            and (vr5 <= 0.95)
+            and (now_p >= r["ma20"] * 0.98)
+            and (vs_vwap >= -2.0)
+        ):
+            def_p = max(now_p * 0.955, r["ma20"] * 0.99)
+            ag_sc = float(r.get("active_gene_score", 0.0)) + (1.0 - vr5) * 28.0 + k_support_sc - soft_pen
+            picks_by_scene["🌇场景3B·双放量三浪(主力推荐)"].append(_make_row(
+                "🔥活跃池·涨停/放量回踩", "活跃股性档(0.8x)·尾盘低吸", "14:45~14:55",
+                def_p, now_p * 1.065,
+                f"活跃基因[{r['active_gene_tag']}]·主线[{th}]：近期资金反复介入，今日缩量回踩({pct:+.1f}%/量比{vr5:.2f}x/承接{k_support*100:.0f}%)守MA20({r['ma20']})",
+                core_score=ag_sc + min(r["avg_amt20_yi"], 20.0) * 0.8,
+                elastic_score=ag_sc + fresh_zt_bonus,
+                tier_label="🔥活跃基因池(涨停/放量)",
+            ))
+
+    # V2.6 三层分池独立配额输出：⚡早盘热板优先池 → 🔥活跃基因池(涨停/放量) → 📐策略形态池(趋势/低吸)
+    all_raw_items: list[dict[str, Any]] = []
+    for sc, items in picks_by_scene.items():
+        all_raw_items.extend(items)
+
     final_rows: list[dict[str, Any]] = []
     seen_syms: set[str] = set()
     scene_counts: dict[str, int] = {}
-    core_quota = max(1, max_per_scene // 2)
-    elastic_quota = max(1, max_per_scene - core_quota)
 
-    for sc, items in picks_by_scene.items():
-        picked: list[dict[str, Any]] = []
-        # 1) 🏛️ 大中军榜（20日均额 >= 8亿优先）
-        core_pool = sorted(
-            [it for it in items if it["_avg20"] >= 8.0 and it["symbol"] not in seen_syms],
-            key=lambda x: x["_core_score"],
-            reverse=True,
-        )
-        for it in core_pool[:core_quota]:
-            seen_syms.add(it["symbol"])
-            row_clean = {k: v for k, v in it.items() if not k.startswith("_")}
-            row_clean["风格定位"] = "🏛️大中军稳健"
-            picked.append(row_clean)
-
-        # 2) 🚀 高弹性涨停基因榜（20日均额 < 10亿优先，彻底摆脱大盘成交额碾压）
-        elastic_pool = sorted(
-            [it for it in items if it["_avg20"] < 10.0 and it["symbol"] not in seen_syms],
-            key=lambda x: x["_elastic_score"],
-            reverse=True,
-        )
-        for it in elastic_pool[:elastic_quota]:
-            seen_syms.add(it["symbol"])
-            row_clean = {k: v for k, v in it.items() if not k.startswith("_")}
+    def _tag_style(it: dict[str, Any]) -> dict[str, Any]:
+        row_clean = {k: v for k, v in it.items() if not k.startswith("_")}
+        if it["_avg20"] >= dyn_core_yi:
+            row_clean["风格定位"] = "🏛️大中军主力"
+        else:
             zt_tag = f"·{it['_zt60']}板基因" if it["_zt60"] > 0 else ""
-            row_clean["风格定位"] = f"🚀高弹性{zt_tag}"
-            picked.append(row_clean)
+            row_clean["风格定位"] = f"🚀高弹性严选{zt_tag}"
+        return row_clean
 
-        # 3) 若任一榜不足配额，从剩余池按综合分顺位补齐至 max_per_scene
-        if len(picked) < max_per_scene:
-            rem_pool = sorted(
-                [it for it in items if it["symbol"] not in seen_syms],
-                key=lambda x: max(x["_core_score"], x["_elastic_score"]),
-                reverse=True,
-            )
-            for it in rem_pool:
-                seen_syms.add(it["symbol"])
-                row_clean = {k: v for k, v in it.items() if not k.startswith("_")}
-                row_clean["风格定位"] = "🏛️大中军稳健" if it["_avg20"] >= 8.0 else f"🚀高弹性{'·'+str(it['_zt60'])+'板基因' if it['_zt60']>0 else ''}"
-                picked.append(row_clean)
-                if len(picked) >= max_per_scene:
-                    break
+    # 池 1：⚡ 早盘热板·活跃优先（热板内活跃基因 + 同涨停搭档排最前）
+    tier1_pool = sorted(
+        [it for it in all_raw_items if it["选股分层"] == "⚡早盘热板·活跃优先"],
+        key=lambda x: (1 if x["_is_active_gene"] else 0, max(x["_core_score"], x["_elastic_score"])),
+        reverse=True,
+    )
+    t1_cnt = 0
+    for it in tier1_pool:
+        if it["symbol"] in seen_syms:
+            continue
+        seen_syms.add(it["symbol"])
+        final_rows.append(_tag_style(it))
+        t1_cnt += 1
+        if t1_cnt >= max_per_scene:
+            break
+    scene_counts["⚡早盘热板·活跃优先"] = t1_cnt
 
-        scene_counts[sc] = len(picked)
-        final_rows.extend(picked)
+    # 池 2：🔥 活跃基因池（近20日有涨停 / 近15日放量中大阳 / 5日明显放量）
+    tier2_pool = sorted(
+        [it for it in all_raw_items if it["选股分层"] == "🔥活跃基因池(涨停/放量)" and it["symbol"] not in seen_syms],
+        key=lambda x: (x["_active_gene_score"] * 0.6 + max(x["_core_score"], x["_elastic_score"])),
+        reverse=True,
+    )
+    t2_cnt = 0
+    for it in tier2_pool:
+        if it["symbol"] in seen_syms:
+            continue
+        seen_syms.add(it["symbol"])
+        final_rows.append(_tag_style(it))
+        t2_cnt += 1
+        if t2_cnt >= max_per_scene:
+            break
+    scene_counts["🔥活跃基因池(涨停/放量)"] = t2_cnt
+
+    # 池 3：📐 策略形态池（稳健多头缩量回踩 / 左侧4维地量企稳）
+    tier3_pool = sorted(
+        [it for it in all_raw_items if it["选股分层"] == "📐策略形态池(趋势/低吸)" and it["symbol"] not in seen_syms],
+        key=lambda x: max(x["_core_score"], x["_elastic_score"]),
+        reverse=True,
+    )
+    t3_cnt = 0
+    for it in tier3_pool:
+        if it["symbol"] in seen_syms:
+            continue
+        seen_syms.add(it["symbol"])
+        final_rows.append(_tag_style(it))
+        t3_cnt += 1
+        if t3_cnt >= max_per_scene:
+            break
+    scene_counts["📐策略形态池(趋势/低吸)"] = t3_cnt
+
+    out_df = pd.DataFrame(final_rows)
+    # 第三层硬红线闭环：在最终候选股上自动挂载「减持 + 财报季业绩预亏」硬排雷（剔除 danger 级硬雷）
+    if not out_df.empty:
+        try:
+            from quant.risk_shield import attach_risk_shield
+            out_df = attach_risk_shield(out_df, symbol_col="symbol", hide_danger=True, check_earnings_online=True)
+        except Exception:
+            pass
 
     return {
         "ok": True,
         "clock": clock,
-        "df": pd.DataFrame(final_rows),
+        "df": out_df,
         "scene_counts": scene_counts,
         "hot_s2_themes": list(hot_s2_themes.keys()),
         "left_4d_themes": sorted(left_4d_themes),

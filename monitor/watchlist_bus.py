@@ -632,7 +632,19 @@ def list_watch_radar_live(
         rt_sell_px = float(row.get("reverse_t_sell_price") or 0.0) if str(row.get("reverse_t_date") or "") == today_str else 0.0
         is_20cm = sym.startswith(("300", "301", "688"))
         not_limit_up = pct < (19.0 if is_20cm else 9.5)
-        rt_sell_trigger = (pos_status == "已有老仓(可卖)" and vs_avg >= 2.5 and not_limit_up and rt_sell_px <= 0)
+        # 第六层 V2.5：反T 高抛门槛按个股近期振幅自适应（稳健中军 ~2.3%，高弹性活跃股 ~3.2%），且板块🔥黄金发酵共振时暂缓高抛防卖飞涨停
+        hi20_v = float(tech.get("high_20d") or 0.0) if tech else 0.0
+        lo20_v = float(tech.get("low_20d") or 0.0) if tech else 0.0
+        amp20_pct = ((hi20_v / lo20_v - 1.0) * 100.0) if (hi20_v > 0 and lo20_v > 0) else 15.0
+        rt_vs_vwap_need = round(max(2.2, min(3.4, 2.0 + amp20_pct * 0.045)), 2)
+        sector_booming = bool(sec_anchor and sec_anchor.get("zt_cnt", 0) >= 2 and sec_anchor.get("zb_rate", 100.0) < 30.0)
+        rt_sell_trigger = (
+            pos_status == "已有老仓(可卖)"
+            and vs_avg >= rt_vs_vwap_need
+            and not_limit_up
+            and rt_sell_px <= 0
+            and not sector_booming
+        )
         rt_buyback_trigger = (
             pos_status == "已有老仓(可卖)"
             and rt_sell_px > 0
@@ -796,6 +808,21 @@ def run_ai_dynamic_watch_cycle(
         return {"ok": False, "error": "盯盘队列为空，请先推送或添加标的"}
 
     mkt_ctx = fetch_market_and_sector_context()
+    # 第七层 V2.5：同步注入第一层大盘四维基调、🟠冰点触底蓄势与双创风格风向标，保证盘中 AI 与第一层 100% 同频
+    try:
+        from monitor.sector_clock import compute_dynamic_sector_clock
+        clk_v25 = compute_dynamic_sector_clock()
+        if clk_v25.get("ok"):
+            mkt_ctx["layer1_v25"] = {
+                "mkt_score": clk_v25.get("mkt_score"),
+                "gate_label": clk_v25.get("gate_label"),
+                "bottom_ready": clk_v25.get("bottom_ready"),
+                "bottom_reason": clk_v25.get("bottom_reason"),
+                "style_compass": clk_v25.get("style_compass"),
+                "allowed_slots": clk_v25.get("allowed_slots"),
+            }
+    except Exception:
+        pass
     mkt_ctx_clean = {k: v for k, v in mkt_ctx.items() if not k.startswith("_")}
     stocks_packet = live_df[
         [

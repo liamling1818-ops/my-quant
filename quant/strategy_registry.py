@@ -240,6 +240,9 @@ def run_10yr_fast_backtest(
         FROM read_parquet('{inst_glob}', hive_partitioning=true)
         GROUP BY symbol
         HAVING NOT ends_with(symbol, '.BJ')
+           AND NOT starts_with(symbol, '300')
+           AND NOT starts_with(symbol, '301')
+           AND NOT starts_with(symbol, '688')
            AND NOT regexp_matches(COALESCE(MAX(name), ''), '(?i)(ST|退)')
     ),
     adj AS (
@@ -413,6 +416,7 @@ def run_published_strategy_screener(
     ).df()
     inst_df = inst_df[
         (~inst_df["symbol"].str.endswith(".BJ")) &
+        (~inst_df["symbol"].str.startswith(("300", "301", "688"))) &
         (~inst_df["name"].fillna("").str.contains("ST|退", case=False, regex=True))
     ].copy()
     valid_syms = set(inst_df["symbol"])

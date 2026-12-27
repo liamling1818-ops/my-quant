@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, asdict
+from datetime import datetime
 from typing import Any
 import pandas as pd
 
@@ -40,17 +41,24 @@ def _to_market_sym(sym: str) -> str:
     return f"{s}.SH" if s.startswith(("6", "5")) else f"{s}.SZ"
 
 
+def _is_earnings_blackout_window(now_dt: datetime | None = None) -> bool:
+    """判断当前是否处于 A 股财报/业绩预告暴雷密集窗口（1/4/8/10 月下旬）."""
+    dt = now_dt or datetime.now()
+    return dt.month in (1, 4, 8, 10) and dt.day >= 15
+
+
 def scan_risk_shield(
     symbols: list[str],
     check_earnings_online: bool = True,
 ) -> list[RiskShieldItem]:
-    """对候选股列表执行 5 项自动排雷，返回与输入顺序一致的排雷结果."""
+    """对候选股列表执行硬事实排雷（含财报季预亏升级为一票否决）."""
     if not symbols:
         return []
 
     msyms = [_to_market_sym(s) for s in symbols]
     lake_map = load_local_lake_risk_map(msyms)
     meta_cache = TdxMetaCache()
+    in_earnings_season = _is_earnings_blackout_window()
 
     results: list[RiskShieldItem] = []
     for msym in msyms:
@@ -68,6 +76,12 @@ def scan_risk_shield(
         flags: list[str] = []
         level = "pass"
         score = 100
+
+        # 0. 交易权限硬屏蔽：自动过滤创业板(300/301)、科创板(688)与北交所(.BJ)
+        if msym.startswith(("300", "301", "688")) or msym.endswith(".BJ"):
+            flags.append("🔴 非主板权限屏蔽(双创/北交所)")
+            level = "danger"
+            score -= 80
 
         # 1. ST / *ST / 退市一票否决
         if "ST" in name.upper() or "退" in name:
@@ -97,17 +111,22 @@ def scan_risk_shield(
                 flags.append(f"🟡 小额解禁({udate})")
                 score -= 5
 
-        # 4. 业绩预亏 / 首亏 / 增亏排雷（仅在需要时按需查东财最新业绩预告）
+        # 4. 业绩预亏 / 首亏 / 增亏排雷（财报密集期 1/4/8/10 月下旬自动升级为 🔴 一票否决）
         earnings_info = None
         if check_earnings_online:
             earnings_info = fetch_em_earnings_warning(code6)
             if earnings_info:
                 ptype = earnings_info.get("predict_type", "")
                 if any(k in ptype for k in ("首亏", "增亏", "续亏", "预减")):
-                    flags.append(f"🟠 业绩预警({ptype})")
-                    if level == "pass":
-                        level = "warn"
-                    score -= 25
+                    if in_earnings_season and any(k in ptype for k in ("首亏", "增亏", "续亏")):
+                        flags.append(f"🔴 财报季业绩暴雷硬否决({ptype})")
+                        level = "danger"
+                        score -= 45
+                    else:
+                        flags.append(f"🟠 业绩预警({ptype})")
+                        if level == "pass":
+                            level = "warn"
+                        score -= 25
 
         # 5. 流动性与极端波动提示
         avg_amt5 = linfo.get("avg_amt5_yi")
