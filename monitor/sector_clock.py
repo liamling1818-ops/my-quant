@@ -1011,7 +1011,7 @@ def run_three_scenarios_scanner(
     # 第三层硬红线：仅选沪深主板 10cm（彻底排除北交所 .BJ、创业板 300/301、科创板 688）
     full_theme_df = build_standard_theme_map()
     full_theme_df = full_theme_df[
-        (~full_theme_df["symbol"].str.startswith(("300", "301", "688")))
+        (~full_theme_df["symbol"].str.startswith(("300", "301", "688", "689")))
         & (~full_theme_df["symbol"].str.endswith(".BJ"))
     ].copy()
     if full_theme_df.empty:
@@ -1119,7 +1119,7 @@ def run_three_scenarios_scanner(
     if recent_10_dts:
         cutoff_10d = recent_10_dts[0]
         for sym_k, gk in bars.groupby("symbol", sort=False):
-            if sym_k.startswith(("300", "301", "688")) or sym_k.endswith(".BJ"):
+            if sym_k.startswith(("300", "301", "688", "689")) or sym_k.endswith(".BJ"):
                 continue
             l2k = str(gk["l2"].iloc[-1] or "").strip() if "l2" in gk.columns else ""
             if not l2k or len(gk) < 2:
@@ -1148,7 +1148,7 @@ def run_three_scenarios_scanner(
     for sym, g in bars.groupby("symbol", sort=False):
         if sym in exclude_set or sym in unlock_syms or len(g) < 30:
             continue
-        if sym.startswith(("300", "301", "688")) or sym.endswith(".BJ"):
+        if sym.startswith(("300", "301", "688", "689")) or sym.endswith(".BJ"):
             continue
         o = g["open"].values
         c = g["close"].values
@@ -1210,7 +1210,7 @@ def run_three_scenarios_scanner(
         is_bear_knife = (ma5 < ma10 < ma20) and (c[-1] < ma5) and (rsi6 > 20.0)
 
         # 轨道 B 妖股特征 & 第 1 层活跃基因底座特征（近期涨停 / 放量中大阳 / 5日明显放量）
-        is_10cm = not sym.startswith(("300", "301", "688"))
+        is_10cm = not sym.startswith(("300", "301", "688", "689"))
         zt_mult = 1.10 if is_10cm else 1.20
         prev_ret = (c[-1] / c[-2] - 1.0) * 100.0 if len(c) >= 2 else 0.0
         zt_flags = [(c[k - 1] > 0 and c[k] >= round(c[k - 1] * 1.10, 2) - 0.005) for k in range(len(c) - 5, len(c))]
@@ -1416,6 +1416,30 @@ def run_three_scenarios_scanner(
             and c[-1] >= ign_open * 0.985
         )
 
+        # V2.7 实证量价三剑客 + VSA 努力与结果综合排序分（经 2023-2026 四年全主板 10cm X光盲测验证）
+        vp_corr20 = 0.0
+        if len(c) >= 20 and np.std(c[-20:]) > 1e-8 and np.std(a[-20:]) > 1e-8:
+            vp_corr20 = float(-np.corrcoef(c[-20:], a[-20:])[0, 1])
+            if np.isnan(vp_corr20):
+                vp_corr20 = 0.0
+        vol_shrink_5_20 = (avg_amt5_yi / avg_amt20_yi) if avg_amt20_yi > 0 else 1.0
+        obv20_rev = 0.0
+        if len(c) >= 21 and np.sum(a[-20:]) > 0:
+            signs_20 = np.sign(np.diff(c[-21:]))
+            obv20_rev = float(-np.sum(signs_20 * a[-20:]) / np.sum(a[-20:]))
+        body_pct_last = abs(c[-1] - o[-1]) / c[-1] if c[-1] > 0 else 0.01
+        vsa_eff_raw = float(np.log(np.clip((a[-1] / max(avg_amt20, 1e-6)) / (body_pct_last + 0.006), 0.1, 200.0))) if avg_amt20 > 0 else 0.0
+        vsa_effort_pos = vsa_eff_raw * (0.5 - pos60 / 100.0)
+
+        vp_alpha_bonus = round(
+            float(np.clip(vp_corr20, -1.0, 1.0)) * 10.0
+            + float(np.clip(1.0 - vol_shrink_5_20, -0.5, 0.7)) * 16.0
+            + float(np.clip(obv20_rev, -0.6, 0.6)) * 8.0
+            + float(np.clip(vsa_effort_pos, -1.5, 1.5)) * 4.0,
+            1,
+        )
+        vp_tag = "💎控盘锁仓" if (vp_corr20 >= 0.25 and vol_shrink_5_20 <= 0.75) else ""
+
         if is_s1a_pre or is_s3b_pre or is_s3a_pre or is_s2_pre or is_s1b_pre or is_active_pullback_pre or is_ign_pullback_pre:
             candidates.append({
                 "symbol": sym,
@@ -1444,6 +1468,9 @@ def run_three_scenarios_scanner(
                 "atr_bias20": round(atr_bias20, 2),
                 "boll_z20": round(boll_z20, 2),
                 "ret5_z": round(ret5_z, 2),
+                "vp_corr20": round(vp_corr20, 2),
+                "vp_alpha_bonus": vp_alpha_bonus,
+                "vp_tag": vp_tag,
                 "dd_from_hi20": round(dd_from_hi20, 1),
                 "pos60": round(pos60, 1),
                 "prev_ret": round(prev_ret, 2),
@@ -1613,11 +1640,13 @@ def run_three_scenarios_scanner(
                 "_active_gene_score": float(r.get("active_gene_score", 0.0)),
             }
 
-        # V2.5 第五层：统一连续综合打分（量价 + K线承接质量 + 紧凑结构/新鲜涨停基因 - 第三层软风险扣分）
+        # V2.7 第五层：实证量价三剑客 (VP_Golden_2F + OBV反转 + VSA努力结果) + 防光脚阴线底线
         hi_p = float(s.get("Max", 0) or now_p)
         k_support = ((now_p - lo_p) / (hi_p - lo_p)) if (hi_p > lo_p and lo_p > 0) else 0.5
-        # K 线承接分（0~20）：有下影线/尾盘拉回拿高分，光脚阴线收在日内最低点给 0 分
-        k_support_sc = round(k_support * 20.0, 1)
+        # X光体检调优：日线 K_Support 无条件 IC=-0.012，故由 0~20 降权为仅防光脚阴线底线(-8 ~ +6)
+        k_support_sc = -8.0 if k_support < 0.20 else round(k_support * 6.0, 1)
+        vp_alpha = float(r.get("vp_alpha_bonus", 0.0))
+        vp_tag_s = f"·{r['vp_tag']}" if r.get("vp_tag") else ""
         soft_pen = float(r.get("soft_risk_pen", 0.0))
         # 60日涨停基因平滑倒U曲线（1板+8 / 2板+12 / 3板+9 / 4板+4 / ≥5板归0，消除2→3板悬崖且不奖励过热老妖）
         zt60_val = int(r.get("zt_60d", 0))
@@ -1737,8 +1766,8 @@ def run_three_scenarios_scanner(
             if l2_zt_10d >= 3:
                 hot_tags.append(f"细分[{r.get('l2','')}]10日{l2_zt_10d}板")
             hot_note = f"·🔥{'+'.join(hot_tags)}" if hot_tags else ""
-            core_sc = oversold_bonus + hot_attn_total + (1.0 - vr5) * 28.0 + max(0.0, 1.0 - shrink_vs20) * 18.0 + k_support_sc + min(r["avg_amt20_yi"], 20.0) * 0.8 - left_pen
-            elastic_sc = oversold_bonus + hot_attn_total + (1.0 - vr5) * 30.0 + max(0.0, 1.0 - shrink_vs20) * 22.0 + k_support_sc - left_pen
+            core_sc = oversold_bonus + hot_attn_total + vp_alpha + (1.0 - vr5) * 24.0 + k_support_sc + min(r["avg_amt20_yi"], 20.0) * 0.8 - left_pen
+            elastic_sc = oversold_bonus + hot_attn_total + vp_alpha + (1.0 - vr5) * 26.0 + k_support_sc - left_pen
             picks_by_scene["💎场景3A·尾盘左侧4维(0.5x试错)"].append(_make_row(
                 "💎场景3A·尾盘左侧4维(0.5x试错)", "试错档(0.5x)·主力留给3B", "14:45~14:55",
                 def_p, now_p * 1.06,
@@ -1764,9 +1793,9 @@ def run_three_scenarios_scanner(
             picks_by_scene["🌇场景3B·双放量三浪(主力推荐)"].append(_make_row(
                 "🌇场景3B·双放量三浪(主力推荐)", "主力标准仓(1.0x)·大中军优先", "14:45~14:55",
                 def_p, now_p * 1.06,
-                f"主线[{th}]({ti.get('_stage','')}/密度{ti.get('_zt_density_10d',0):.1f}%)：两波进攻({r['atk_w1']}+{r['atk_w2']}次)且底抬高，今日{green_tag}({pct:+.1f}%/量比{vr5:.2f}x/K线承接{k_support*100:.0f}%)守MA10({r['ma10']})",
-                core_score=(1.0 - vr5) * 30.0 + k_support_sc + min(r["avg_amt20_yi"], 20.0) * 1.0 - dd20_abs * 1.2 + ret20_clip * 0.6 - soft_pen,
-                elastic_score=fresh_zt_bonus + (1.0 - vr5) * 30.0 + k_support_sc - dd20_abs * 1.4 - soft_pen,
+                f"主线[{th}]({ti.get('_stage','')}/密度{ti.get('_zt_density_10d',0):.1f}%){vp_tag_s}：两波进攻({r['atk_w1']}+{r['atk_w2']}次)且底抬高，今日{green_tag}({pct:+.1f}%/量比{vr5:.2f}x/量价分{vp_alpha:+.1f})守MA10({r['ma10']})",
+                core_score=vp_alpha + (1.0 - vr5) * 24.0 + k_support_sc + min(r["avg_amt20_yi"], 20.0) * 1.0 - dd20_abs * 1.2 + ret20_clip * 0.6 - soft_pen,
+                elastic_score=vp_alpha + fresh_zt_bonus + (1.0 - vr5) * 24.0 + k_support_sc - dd20_abs * 1.4 - soft_pen,
             ))
 
         # 黄金买点：起爆阳线后 1~3 日极度缩量回踩不破起爆底（优先送入活跃基因池）
@@ -1781,7 +1810,7 @@ def run_three_scenarios_scanner(
             and (now_p >= ign_open * 0.985)
         ):
             def_p = round(ign_open * 0.985, 2)
-            ign_sc = 24.0 + float(r.get("active_gene_score", 0.0)) + (1.0 - ign_shrink) * 32.0 + k_support_sc - soft_pen
+            ign_sc = 24.0 + vp_alpha + float(r.get("active_gene_score", 0.0)) + (1.0 - ign_shrink) * 28.0 + k_support_sc - soft_pen
             picks_by_scene["🌇场景3B·双放量三浪(主力推荐)"].append(_make_row(
                 "🎯活跃池·起爆极度缩量回踩", "主力低吸档(1.0x)·守起爆底", "14:45~14:55",
                 def_p, now_p * 1.075,
@@ -1804,9 +1833,9 @@ def run_three_scenarios_scanner(
             picks_by_scene["🌅场景1B·早盘缩量绿盘低吸"].append(_make_row(
                 "🌅场景1B·早盘缩量绿盘低吸", "早盘50%试仓+尾盘50%确认", "09:35~10:30",
                 def_p, now_p * 1.06,
-                f"主线[{th}]多头趋势股：今日小幅绿盘({pct:+.1f}%)缩量回踩(量比{vr5:.2f}x/承接{k_support*100:.0f}%)守住MA10({r['ma10']})，适合分批低吸",
-                core_score=(1.0 - vr5) * 30.0 + k_support_sc + min(r["avg_amt20_yi"], 20.0) * 1.0 - dd20_abs * 1.2 + ret20_clip * 0.6 - soft_pen,
-                elastic_score=fresh_zt_bonus + (1.0 - vr5) * 30.0 + k_support_sc - dd20_abs * 1.4 - soft_pen,
+                f"主线[{th}]多头趋势股{vp_tag_s}：今日小幅绿盘({pct:+.1f}%)缩量回踩(量比{vr5:.2f}x/量价分{vp_alpha:+.1f})守住MA10({r['ma10']})，适合分批低吸",
+                core_score=vp_alpha + (1.0 - vr5) * 24.0 + k_support_sc + min(r["avg_amt20_yi"], 20.0) * 1.0 - dd20_abs * 1.2 + ret20_clip * 0.6 - soft_pen,
+                elastic_score=vp_alpha + fresh_zt_bonus + (1.0 - vr5) * 24.0 + k_support_sc - dd20_abs * 1.4 - soft_pen,
             ))
 
         # 活跃基因池专属兜底：近期有过涨停或明显放量攻击的主线股，今日缩量回踩守MA20（拦截长阴派发未收复与普涨日滞涨股）
@@ -1821,11 +1850,11 @@ def run_three_scenarios_scanner(
             and (vs_vwap >= -2.0)
         ):
             def_p = max(now_p * 0.955, r["ma20"] * 0.99)
-            ag_sc = float(r.get("active_gene_score", 0.0)) + (1.0 - vr5) * 28.0 + k_support_sc - soft_pen
+            ag_sc = vp_alpha + float(r.get("active_gene_score", 0.0)) + (1.0 - vr5) * 24.0 + k_support_sc - soft_pen
             picks_by_scene["🌇场景3B·双放量三浪(主力推荐)"].append(_make_row(
                 "🔥活跃池·涨停/放量回踩", "活跃股性档(0.8x)·尾盘低吸", "14:45~14:55",
                 def_p, now_p * 1.065,
-                f"活跃基因[{r['active_gene_tag']}]·主线[{th}]：近期资金反复介入，今日缩量回踩({pct:+.1f}%/量比{vr5:.2f}x/承接{k_support*100:.0f}%)守MA20({r['ma20']})",
+                f"活跃基因[{r['active_gene_tag']}]·主线[{th}]{vp_tag_s}：近期资金反复介入，今日缩量回踩({pct:+.1f}%/量比{vr5:.2f}x/量价分{vp_alpha:+.1f})守MA20({r['ma20']})",
                 core_score=ag_sc + min(r["avg_amt20_yi"], 20.0) * 0.8,
                 elastic_score=ag_sc + fresh_zt_bonus,
                 tier_label="🔥活跃基因池(涨停/放量)",

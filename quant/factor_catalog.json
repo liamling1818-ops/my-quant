@@ -199,25 +199,25 @@
       "factor_id": "Explosive_Yin_Weak_To_Strong",
       "name": "爆量分歧阴线次日该弱不弱(早盘弱转强)",
       "category": "intraday_reversal",
-      "status": "candidate",
+      "status": "deprecated",
       "direction": "boolean_signal",
       "formula": "prev_day(amt>=2.5*amt20 & close<open & recent_zt) & today(-3%<=open_pct<=+2% & fast_turn_red_above_vwap)",
       "code_refs": [],
       "default_params": {"prev_amt_mult": 2.5, "open_pct_min": -3.0, "open_pct_max": 2.0},
       "sweep_grid": {"prev_amt_mult": [2.0, 2.5, 3.0], "open_pct_min": [-4.0, -3.0, -2.0]},
-      "notes": "源自2026-11-24国光股份早盘反包案例，待做10年全样本回测验证后决定是否纳入"
+      "empirical_findings": "2023-2026纯主板10cm全样本证伪(n=10024)：收盘买T+1仅41.2%(-0.64%)、T+3仅38.1%(-1.22%)；高开弱转强(+0.5%~+4%,n=1485)开盘买T+1仍44.5%(-0.05%)，已淘汰归档"
     },
     {
       "factor_id": "Yesterday_ZT_Premium",
-      "name": "昨日涨停股今日溢价/红盘率",
+      "name": "昨日涨停股今日溢价/红盘率(反向情绪指示)",
       "category": "market_sentiment",
-      "status": "candidate",
-      "direction": "higher_better",
+      "status": "tested",
+      "direction": "contrarian_regime",
       "formula": "median_ret(yesterday_zt_pool_today), red_ratio(yesterday_zt_pool_today)",
       "code_refs": ["monitor/emotion_archive.py"],
-      "default_params": {"min_median_pct": 0.5, "min_red_ratio": 55.0},
-      "sweep_grid": {"min_median_pct": [0.0, 0.5, 1.0, 1.5], "min_red_ratio": [50.0, 55.0, 60.0]},
-      "notes": "衡量短线接力真实赚钱效应，待接入10年数据湖检验其对弱市修复窗的增强效果"
+      "default_params": {"climax_median_pct": 1.5, "climax_red_ratio": 60.0, "ice_median_pct": -2.0},
+      "sweep_grid": {"climax_median_pct": [1.0, 1.5, 2.0]},
+      "empirical_findings": "2023-2026实证为反向情绪指示器而非顺势追涨因子：强接力高潮日(>=+1.5%&红盘>=60%,345天)次日全A胜率仅36.8%(-0.26%)、T+5(-0.61%)；极度核按钮日(<-2%&红盘<35%,81天)次日胜率最高48.1%、T+3 50.6%(+0.07%)"
     },
     {
       "factor_id": "Hot_Memory_Sector_Attention",
@@ -266,6 +266,78 @@
       "default_params": {"index_symbol": "000001.SH"},
       "sweep_grid": {},
       "notes": "自动提取盘前策略中的全市场情绪先锋、情绪温度与上证支撑/压力位，盘中实时判定是否破位并弹窗提示控仓"
+    },
+    {
+      "factor_id": "Left_Ice_Score",
+      "name": "个股左侧急杀错杀冰点分",
+      "category": "left_icepoint",
+      "status": "active",
+      "direction": "higher_better",
+      "formula": "0.45*(-Z20) + 0.35*(-r5/(ATR20*sqrt(5))) + 0.20*(-log_r/ATR20) - bubble_penalty(2.0)",
+      "code_refs": ["quant/left_icepoint_scanner.py:scan_dual_left_icepoints", "quant/factor_lab.py:run_factor_xray_audit"],
+      "default_params": {"min_score": 2.3, "resonance_ice20_min": 10, "resonance_ice25_min": 3},
+      "sweep_grid": {"min_score": [2.0, 2.3, 2.5, 2.8]},
+      "empirical_findings": "2025-2026纯主板10cm叠加批量共振(n=815)：T+3胜率73.1%(+2.42%)、T+5胜率79.1%(+3.65%)、P10仅-2.29%；孤立单发日仅33.3%(-1.62%)必须一票否决"
+    },
+    {
+      "factor_id": "Left_Vol_Bottom",
+      "name": "跌久波动窒息底部因子",
+      "category": "left_icepoint",
+      "status": "active",
+      "direction": "higher_better",
+      "formula": "(Pos120<=25%) & (ret20<=-10%) & (ATR5/ATR20<=0.65) & (amt5/amt20<=0.60) & (lo5>=lo20*1.005)",
+      "code_refs": ["quant/left_icepoint_scanner.py:scan_dual_left_icepoints", "quant/factor_lab.py:run_factor_xray_audit"],
+      "default_params": {"pos120_max": 25.0, "vol_comp_max": 0.65, "amt_comp_max": 0.60, "resonance_min": 15},
+      "sweep_grid": {"vol_comp_max": [0.55, 0.65, 0.75], "resonance_min": [10, 15, 20]},
+      "empirical_findings": "2025-2026纯主板10cm叠加批量共振(n=1214)：T+5胜率64.5%(+2.15%)、T+10胜率73.2%(+4.52%)；2026-12-07共振日20战20胜(T+10均+10.53%)"
+    },
+    {
+      "factor_id": "VP_Corr_PriceAmt",
+      "name": "20日价量相关性反转(控盘锁仓)",
+      "category": "volume_price",
+      "status": "active",
+      "direction": "higher_better",
+      "formula": "-Corr(close, amount, 20)",
+      "code_refs": ["monitor/sector_clock.py:run_three_scenarios_scanner", "quant/factor_lab.py"],
+      "default_params": {"window": 20, "weight": 10.0},
+      "sweep_grid": {"window": [10, 15, 20, 30]},
+      "empirical_findings": "2023-2024 IS 5日IC +0.0673，2025-2026 OOS 5日IC +0.0494 (ICIR +0.403, 胜68.2%, 5日多空+0.83%)，与Vol_Shrink_5_20相关仅+0.03，已正式接入主选股排序"
+    },
+    {
+      "factor_id": "VP_OBV20_Rev",
+      "name": "OBV 20日净流出反转",
+      "category": "volume_price",
+      "status": "active",
+      "direction": "higher_better",
+      "formula": "-sum(sign(ret1)*amt, 20) / (amt20 * 20)",
+      "code_refs": ["monitor/sector_clock.py:run_three_scenarios_scanner", "learning/notes/12_volume_price_framework_and_factor_research.md"],
+      "default_params": {"window": 20, "weight": 8.0},
+      "sweep_grid": {"window": [10, 20, 30]},
+      "empirical_findings": "2023-2024 IS 5日IC +0.0537，2025-2026 OOS 5日IC +0.0547 (ICIR +0.423, 胜67.4%, 5日多空+0.59%)，与缩量/价量相关性仅+0.37/+0.17，已正式接入主选股排序"
+    },
+    {
+      "factor_id": "VP_Golden_2F",
+      "name": "量价黄金双因子(缩量×价量背离)",
+      "category": "volume_price",
+      "status": "active",
+      "direction": "higher_better",
+      "formula": "0.55 * Rank(Vol_Shrink_5_20) + 0.45 * Rank(VP_Corr_PriceAmt)",
+      "code_refs": ["monitor/sector_clock.py:run_three_scenarios_scanner", "learning/notes/12_volume_price_framework_and_factor_research.md"],
+      "default_params": {"w_shrink": 0.55, "w_vp_corr": 0.45},
+      "sweep_grid": {"w_shrink": [0.4, 0.55, 0.65]},
+      "empirical_findings": "2025-2026 OOS 5日IC飙升至+0.0717 (ICIR +0.678, 胜74.4%)，10日IC +0.0834 (ICIR +0.765)，1+1>2增量极其显著，已正式接入主选股排序"
+    },
+    {
+      "factor_id": "VSA_Effort_Pos",
+      "name": "VSA努力与结果×位置(低位吸收/高位滞涨)",
+      "category": "volume_price",
+      "status": "active",
+      "direction": "higher_better",
+      "formula": "ln((amt/amt20)/(body_pct+0.006)) * (0.5 - Pos60)",
+      "code_refs": ["monitor/sector_clock.py:run_three_scenarios_scanner", "learning/notes/12_volume_price_framework_and_factor_research.md"],
+      "default_params": {"weight": 4.0},
+      "sweep_grid": {"weight": [2.0, 4.0, 6.0]},
+      "empirical_findings": "2023-2024 IS 5日IC +0.0600，2025-2026 OOS 5日IC +0.0535 (ICIR +0.363)，低位放量砸不动=吸收加分、高位放量涨不动=派发扣分，已正式接入主选股排序"
     }
   ]
 }

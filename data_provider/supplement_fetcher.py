@@ -449,7 +449,7 @@ def fetch_tencent_intraday_profiles(symbols: list[str]) -> dict[str, dict[str, A
             # 距日内高点回撤
             pullback_from_high = round((last_p / hi_bar[1] - 1) * 100.0, 2) if hi_bar[1] > 0 else 0.0
 
-            # 近 15 分钟斜率与量能比
+            # 近 15 分钟 / 近 5 分钟斜率、距日内低点反弹与量能比（用于防接飞刀分时二次确认）
             idx15 = max(0, len(parsed) - 16)
             p15 = parsed[idx15][1]
             v15 = max(0.0, last_cv - parsed[idx15][2])
@@ -457,6 +457,19 @@ def fetch_tencent_intraday_profiles(symbols: list[str]) -> dict[str, dict[str, A
             span_min = max(1, len(parsed) - 1 - idx15)
             recent_15m_pct = round((last_p / p15 - 1) * 100.0, 2) if p15 > 0 else 0.0
             recent_15m_vol_ratio = round((v15 / span_min) / avg_v_per_min, 2) if avg_v_per_min > 0 else 1.0
+
+            idx5 = max(0, len(parsed) - 6)
+            p5 = parsed[idx5][1]
+            recent_5m_pct = round((last_p / p5 - 1) * 100.0, 2) if p5 > 0 else 0.0
+            rebound_from_low_pct = round((last_p / lo_bar[1] - 1) * 100.0, 2) if lo_bar[1] > 0 else 0.0
+
+            # 提炼最近 12 分钟关键采样点轨迹，供 AI 直观判断是“单边下杀”还是“探底企稳拐头”
+            tail_bars = parsed[-12:]
+            step = 2 if len(tail_bars) > 8 else 1
+            sampled = tail_bars[::step]
+            if sampled and sampled[-1][0] != tail_bars[-1][0]:
+                sampled.append(tail_bars[-1])
+            recent_bars_tail = " → ".join(f"{t[:2]}:{t[2:]}={p:.2f}" for t, p, _, _ in sampled)
 
             # 形态定性
             if pullback_from_high >= -0.5 and above_vwap_ratio >= 65 and recent_15m_pct >= 0.3:
@@ -472,6 +485,17 @@ def fetch_tencent_intraday_profiles(symbols: list[str]) -> dict[str, dict[str, A
             else:
                 pattern = "⚪ 均价附近震荡"
 
+            is_falling_knife = bool(
+                pattern == "🔴 放量急跌破位"
+                or (recent_15m_pct <= -0.60 and recent_5m_pct <= -0.15 and rebound_from_low_pct < 0.25)
+                or (recent_5m_pct <= -0.45 and rebound_from_low_pct < 0.15)
+            )
+            is_stabilized = bool(
+                (not is_falling_knife)
+                and (rebound_from_low_pct >= 0.25 or recent_5m_pct >= 0.05)
+                and (recent_15m_pct >= -0.45)
+            )
+
             prof = {
                 "bars": len(parsed),
                 "last_time": f"{last_t[:2]}:{last_t[2:]}",
@@ -479,13 +503,18 @@ def fetch_tencent_intraday_profiles(symbols: list[str]) -> dict[str, dict[str, A
                 "low_time": lo_t,
                 "open_30m_pct": open_30m_pct,
                 "pullback_from_high_pct": pullback_from_high,
+                "rebound_from_low_pct": rebound_from_low_pct,
                 "above_vwap_ratio": above_vwap_ratio,
+                "recent_5m_pct": recent_5m_pct,
                 "recent_15m_pct": recent_15m_pct,
                 "recent_15m_vol_ratio": recent_15m_vol_ratio,
+                "recent_bars_tail": recent_bars_tail,
+                "is_falling_knife": is_falling_knife,
+                "is_stabilized": is_stabilized,
                 "pattern": pattern,
                 "summary": (
-                    f"{pattern} | {hi_t}见高(回撤{pullback_from_high}%)/{lo_t}探低 | "
-                    f"均价上占比{above_vwap_ratio}% | 近15m:{recent_15m_pct:+.2f}%(量比{recent_15m_vol_ratio})"
+                    f"{pattern} | {hi_t}见高(回撤{pullback_from_high}%)/{lo_t}探低(反弹+{rebound_from_low_pct}%) | "
+                    f"均价上占比{above_vwap_ratio}% | 近5m:{recent_5m_pct:+.2f}% / 近15m:{recent_15m_pct:+.2f}%(量比{recent_15m_vol_ratio})"
                 ),
             }
             _INTRADAY_CACHE[norm] = (now_ts, prof)

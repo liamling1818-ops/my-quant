@@ -711,16 +711,40 @@ def list_watch_radar_live(
             else:
                 price_signal = "⚪ T+1锁仓观察"
         else:  # 空仓观察
+            # 计算 AI 研判是否处于 6 分钟新鲜窗口内（确保买点必须经过当前分时的 AI 二次确认）
+            ai_updated_str = str(row.get("ai_updated_at") or "").strip()
+            ai_is_fresh = False
+            if len(ai_updated_str) == 8 and ":" in ai_updated_str:
+                try:
+                    t_ai = datetime.strptime(f"{today_str} {ai_updated_str}", "%Y-%m-%d %H:%M:%S")
+                    ai_is_fresh = 0 <= (datetime.now() - t_ai).total_seconds() <= 360
+                except Exception:
+                    ai_is_fresh = False
+            is_falling_knife = bool(intra.get("is_falling_knife", False))
+            rebound_low = float(intra.get("rebound_from_low_pct", 0.0) or 0.0)
+            recent_5m = float(intra.get("recent_5m_pct", 0.0) or 0.0)
+
             if sec_anchor and sec_anchor["zb_cnt"] >= 2 and sec_anchor["zb_rate"] >= 45.0 and not is_rel_strong:
                 price_signal = "🔴 板块炸板勿接飞刀"
             elif is_eod_mode and not is_eod_window:
                 price_signal = f"⏳ 尾盘决策标的(14:45前观察·超额{rs_vs_mkt:+.1f}%)"
             elif buy_allowed and now > 0 and bp > 0 and (dp <= 0 or now > dp) and now <= bp * 1.008:
-                alert_type = "DIP_BUY_ZONE" if ai_act == "DIP_BUY" else "BUY_ZONE"
-                boost = f"（板块{sec_anchor['zt_cnt']}涨停共振）" if (sec_anchor and sec_anchor["zt_cnt"] >= 1 and sec_anchor["zb_rate"] < 35) else ""
-                tag = "尾盘确认买点" if is_eod_mode else ("强支撑低吸点" if ai_act == "DIP_BUY" else "动态推荐买点")
-                alert_text = f"🟢 到达{tag}：现价 {now:.2f} 贴近买点 {bp:.2f}{boost}"
-                price_signal = f"🟢 到达{tag}"
+                # 两阶段防接飞刀机制：价格进入买区后绝不直接报买入！必须排除单边下杀并经 AI 基于分时二次确认！
+                if is_falling_knife:
+                    price_signal = f"⚠️ 买区下杀中(近5m {recent_5m:+.2f}%)·勿接飞刀"
+                elif ai_act in ("BUY", "DIP_BUY") and ai_is_fresh:
+                    alert_type = "DIP_BUY_ZONE" if ai_act == "DIP_BUY" else "BUY_ZONE"
+                    boost = f"（板块{sec_anchor['zt_cnt']}涨停共振）" if (sec_anchor and sec_anchor["zt_cnt"] >= 1 and sec_anchor["zb_rate"] < 35) else ""
+                    tag = "尾盘确认买点" if is_eod_mode else ("强支撑低吸点" if ai_act == "DIP_BUY" else "动态推荐买点")
+                    alert_text = f"🟢 [AI分时二次确认] {tag}：现价 {now:.2f}（距低点反弹+{rebound_low:.2f}% / 买点 {bp:.2f}）{boost}"
+                    price_signal = f"🟢 AI二次确认·{tag}"
+                else:
+                    price_signal = "👀 进入买区·待AI分时二次确认"
+                    alerts.append({
+                        "symbol": sym, "name": name, "type": "BUY_ZONE_PENDING_AI",
+                        "price": round(now, 2), "pct": pct,
+                        "message": f"{name}({sym}) 现价 {now:.2f} 进入买区(≤{bp:.2f})，待 AI 基于分时二次确认防破位（不直接报买）",
+                    })
             elif not buy_allowed:
                 price_signal = "⛔ 风控退潮禁买"
             elif is_rel_strong:
@@ -758,6 +782,7 @@ def list_watch_radar_live(
             "分时均价": round(avg, 2),
             "相对均价(%)": vs_avg,
             "日内分时形态": intraday_summary,
+            "近12分钟分时轨迹": str(intra.get("recent_bars_tail") or "-"),
             "均线与压力支撑": tech_summary,
             "日内高/低": f"{hi:.2f}/{lo:.2f}" if hi > 0 else "-",
             "外盘(%)": out_r,
@@ -827,9 +852,9 @@ def run_ai_dynamic_watch_cycle(
     stocks_packet = live_df[
         [
             "代码", "名称", "持仓状态", "决策模式", "参考成本", "浮盈(%)", "所属板块", "板块涨停锚定",
-            "现价", "涨跌(%)", "相对大盘RS(%)", "分时均价", "相对均价(%)", "日内分时形态", "均线与压力支撑",
+            "现价", "涨跌(%)", "相对大盘RS(%)", "分时均价", "相对均价(%)", "日内分时形态", "近12分钟分时轨迹", "均线与压力支撑",
             "日内高/低", "外盘(%)", "成交额(亿)",
-            "AI动态买点", "AI动态防守", "AI动态止盈",
+            "AI动态买点", "AI动态防守", "AI动态止盈", "盘口触发",
         ]
     ].to_dict(orient="records")
 
@@ -859,7 +884,12 @@ def run_ai_dynamic_watch_cycle(
         "5. **尊重【尾盘确认模式(14:45)】标的**：\n"
         "   - 标记为 `尾盘确认模式(14:45)` 的标的，盘中未触极端硬止损(-6.5%)或反T/止盈时，以 `HOLD / WAIT` 为主并提示留待 14:45 决定。\n"
         "6. **分持仓状态严格隔离**：\n"
-        "   - 【空仓观察】严禁输出 SELL_*/REVERSE_T_*，只输出 BUY / DIP_BUY / WAIT；【今日新仓(T+1)】仅输出 HOLD / HOLD_STRONG / WAIT。\n\n"
+        "   - 【空仓观察】严禁输出 SELL_*/REVERSE_T_*，只输出 BUY / DIP_BUY / WAIT；【今日新仓(T+1)】仅输出 HOLD / HOLD_STRONG / WAIT。\n"
+        "7. **严禁接飞刀 · 买区必须基于分时二次确认（核心铁律）**：\n"
+        "   - 当【空仓观察】标的跌入 `AI动态买点` 附近（如盘口触发显示 `进入买区·待AI分时二次确认` 或 `买区下杀中`）时，绝不能因为“价格到了”就给 BUY！\n"
+        "   - 必须仔细审查其【近12分钟分时轨迹】、【日内分时形态(近5m/近15m涨跌与距低点反弹)】和【相对均价(%)】：\n"
+        "     * 若分时仍在单边向下创新低、放量急跌、反弹无力或贴近防守位摇摇欲坠 → **必须输出 `WAIT`**，在 reason 中明确警示「分时下杀未止跌，谨防破位，暂不买入」，必要时下调 `buy_price`。\n"
+        "     * **只有**分时轨迹出现明确【止跌走平 / 二次探底不破前低 / 缩量企稳拐头向上 / 站回均价】且距防守位有安全缓冲时，才允许输出 `BUY` 或 `DIP_BUY` 二次确认买点！\n\n"
         "你必须**只输出一个合法 JSON 对象**（不要输出多余解释），格式严格如下：\n"
         "{\n"
         '  "market_summary": "一句话概括当前大盘、主线涨停板块梯队与炸板格局（引用真实数据）",\n'
@@ -904,7 +934,15 @@ def run_ai_dynamic_watch_cycle(
             act = str(dec.get("action") or "WAIT").strip().upper()
             if act not in ACTION_BADGE:
                 act = "WAIT"
-            reason = str(dec.get("reason") or "").strip()[:120]
+            # 代码级防接飞刀兜底：若分时明确处于「放量急跌破位 / 买区下杀中」，强制拦下 AI 误判的 BUY/DIP_BUY
+            if act in ("BUY", "DIP_BUY") and (
+                "放量急跌破位" in str(old.get("日内分时形态") or "")
+                or "买区下杀中" in str(old.get("盘口触发") or "")
+            ):
+                act = "WAIT"
+                reason = f"[系统防飞刀拦截] 分时仍在下杀未止跌，暂不买入（原判：{str(dec.get('reason') or '')[:60]}）"
+            else:
+                reason = str(dec.get("reason") or "").strip()[:120]
 
             new_buy = round(float(dec.get("buy_price") or old["AI动态买点"] or 0), 2)
             new_def = round(float(dec.get("defense_price") or old["AI动态防守"] or 0), 2)

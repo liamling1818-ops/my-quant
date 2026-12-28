@@ -12,6 +12,7 @@ import plotly.express as px
 import streamlit as st
 import streamlit.components.v1 as components
 
+from quant.factor_lab import load_factor_catalog, run_factor_xray_audit, update_factor_status
 from quant.historical_screener import (
     get_available_trade_dates,
     load_time_machine_kline,
@@ -438,18 +439,91 @@ def _render_time_machine_tab() -> None:
         )
 
 
+def _render_factor_lab_tab() -> None:
+    """Tab 4：因子统一 X 光体检、衰减周期、相关性去重与生命周期管理实验室."""
+    st.subheader("📊 因子统一 X 光体检 & 共线性去重实验室（纯主板 10cm · 严格截面 Rank IC）")
+    st.caption("把全部核心 Alpha 因子放在同一把尺子上，用 2023–2024 样本内 vs 2025–2026 样本外真实数据做优胜劣汰与冗余合并。")
+
+    fc1, fc2, fc3, fc4 = st.columns([1.2, 1.2, 1.2, 1.4])
+    start_dt = fc1.selectbox("样本起始日", ["2022-01-01", "2023-01-01", "2024-01-01"], index=1, key="fl_start")
+    split_dt = fc2.selectbox("样本外切分日", ["2024-07-01", "2025-01-01", "2025-07-01"], index=1, key="fl_split")
+    min_amt = fc3.number_input("20日均额下限(亿)", min_value=0.5, max_value=10.0, value=1.5, step=0.5, key="fl_amt")
+    fc4.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+    if fc4.button("🔬 一键跑全因子 X 光体检", type="primary", use_container_width=True, key="fl_run_btn"):
+        with st.spinner("DuckDB 正在计算全主板 10cm 每日截面 Rank IC、ICIR、多周期衰减与相关性矩阵..."):
+            st.session_state["factor_xray_res"] = run_factor_xray_audit(
+                start_date=start_dt,
+                split_oos_date=split_dt,
+                min_amt20_yi=float(min_amt),
+            )
+
+    res = st.session_state.get("factor_xray_res")
+    if res and res.get("ok"):
+        st.success(
+            f"体检完成（耗时 `{res['elapsed_sec']}s`）| 样本内 `{res['is_days']}` 交易日 · 样本外 `{res['oos_days']}` 交易日 "
+            f"| 有效纯主板样本 `{res['total_rows']:,}` 条"
+        )
+        st.markdown("#### 1) 核心 Alpha 因子体检总榜（按样本外 5 日截面 Rank IC 降序）")
+        st.dataframe(res["summary_df"], use_container_width=True, hide_index=True)
+
+        st.markdown("#### 2) 高度共线冗余因子对（`|相关系数| ≥ 0.70`，建议合并/只留 ICIR 更高者）")
+        rdf = res.get("redundant_df")
+        if rdf is not None and not rdf.empty:
+            st.dataframe(rdf, use_container_width=True, hide_index=True)
+        else:
+            st.info("当前因子间未发现 |corr| ≥ 0.70 的高度共线对。")
+
+        with st.expander("📐 展开 11×11 因子完整 Spearman 相关性矩阵", expanded=False):
+            st.dataframe(res["corr_df"], use_container_width=True)
+    elif res and not res.get("ok"):
+        st.error(res.get("error"))
+
+    st.divider()
+    st.markdown("#### 3) 因子注册表与生命周期治理（`quant/factor_catalog.json`）")
+    cat = load_factor_catalog()
+    factors = cat.get("factors") or []
+    if factors:
+        cat_rows = [
+            {
+                "因子ID": f.get("factor_id", ""),
+                "名称": f.get("name", ""),
+                "类别": f.get("category", ""),
+                "状态": f.get("status", "active"),
+                "方向": f.get("direction", ""),
+                "公式/逻辑": str(f.get("formula", ""))[:80],
+                "实证/备注": str(f.get("empirical_findings") or f.get("notes") or "")[:90],
+            }
+            for f in factors
+        ]
+        st.dataframe(pd.DataFrame(cat_rows), use_container_width=True, hide_index=True, height=min(520, 48 + 35 * len(cat_rows)))
+
+        g1, g2, g3, g4 = st.columns([2.0, 1.2, 2.0, 1.0])
+        pick_fid = g1.selectbox("选择要调整状态的因子", options=[f["factor_id"] for f in factors], key="fl_gov_fid")
+        new_st = g2.selectbox("目标状态", options=["active", "watch", "tested", "candidate", "deprecated"], key="fl_gov_st")
+        gov_note = g3.text_input("治理备注（可选）", placeholder="如：与Stretch_Z共线0.92，降权归档", key="fl_gov_note")
+        g4.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+        if g4.button("💾 保存状态", use_container_width=True, key="fl_gov_save"):
+            if update_factor_status(pick_fid, new_st, gov_note):
+                st.success(f"已更新 `{pick_fid}` 状态为 `{new_st}`！")
+                st.rerun()
+
+
 def render_research_hub() -> None:
     st.title("🔬 量化研究工作区")
     st.caption("基于本地 10 年全 A 股前复权数据湖（DuckDB 引擎，1,088 万条日 K）做零未来函数选股复盘与参数回测，验证通过后一键发布到「实战选股中心」。")
 
-    tab_tm, tab_bt, tab_reg = st.tabs([
+    tab_tm, tab_bt, tab_fl, tab_reg = st.tabs([
         "⏪ 历史时点回测选股（时光机）",
         "🧪 10 年全市场参数回测",
+        "📊 因子体检 & 去重实验室",
         "📦 已发布策略库（已联动选股器）",
     ])
 
     with tab_tm:
         _render_time_machine_tab()
+
+    with tab_fl:
+        _render_factor_lab_tab()
 
     with tab_bt:
         st.subheader("冰点高胜率超跌策略 · 参数实验室（真实 A 股 T+1 + 扣 0.25% 费率）")

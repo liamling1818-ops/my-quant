@@ -25,6 +25,7 @@ from ai.stock_analyzer import analyze_single_stock_with_ai
 from config import BASE_DIR
 from data_provider.supplement_fetcher import fetch_tencent_realtime_snapshots
 
+from monitor.intraday_anomaly_radar import scan_mainboard_anomalies
 from monitor.sector_clock import (
     compute_dynamic_sector_clock,
     overlay_live_market_clock,
@@ -42,6 +43,7 @@ from monitor.watchlist_bus import (
     send_test_desktop_notification,
     update_watch_prices,
 )
+from quant.left_icepoint_scanner import scan_dual_left_icepoints
 from quant.strategy_registry import list_published_strategies, run_published_strategy_screener
 
 
@@ -346,6 +348,28 @@ def _render_live_radar_panel(
             st.session_state["watch_ai_cycle"] = ai_cycle
 
     live_df, alerts = list_watch_radar_live(desktop_notify=desktop_notify, quote_source=quote_source)
+
+    # 两阶段防接飞刀自动触发：当有标的刚跌入买区（BUY_ZONE_PENDING_AI）且冷却期(120秒)已过，自动介入 AI 基于分时曲线二次确认！
+    pending_ai_alerts = [al for al in alerts if al.get("type") == "BUY_ZONE_PENDING_AI"]
+    if pending_ai_alerts and ai_auto_enabled:
+        confirm_cd: dict = st.session_state.setdefault("buy_zone_ai_confirm_ts", {})
+        now_t = time.time()
+        need_confirm = [al for al in pending_ai_alerts if (now_t - float(confirm_cd.get(al["symbol"], 0.0))) >= 120.0]
+        if need_confirm:
+            for al in need_confirm:
+                confirm_cd[al["symbol"]] = now_t
+            names_str = "、".join(al["name"] for al in need_confirm[:3])
+            with st.spinner(f"🤖 {names_str} 进入买区，正在自动调用 AI 基于近12分钟分时曲线二次确认（防破位接飞刀）..."):
+                ai_cycle = run_ai_dynamic_watch_cycle(
+                    quote_source=quote_source,
+                    desktop_notify=desktop_notify,
+                    auto_apply_anchors=auto_apply_anchors,
+                )
+            st.session_state["watch_ai_cycle"] = ai_cycle
+            st.session_state["last_ai_watch_ts"] = now_t
+            # 重新读取最新盘口与 AI 二次确认结果
+            live_df, alerts = list_watch_radar_live(desktop_notify=desktop_notify, quote_source=quote_source)
+
     st.session_state["latest_watch_df"] = live_df
 
     # 展示 AI 刚刚触发的买卖信号 + 盘口触价告警
@@ -365,6 +389,8 @@ def _render_live_radar_panel(
                 st.error(f"🚨 {al['message']}")
             elif al["type"] in ("SELL_PROFIT", "SELL_PARTIAL", "REVERSE_T_SELL"):
                 st.warning(f"💰 {al['message']}")
+            elif al["type"] == "BUY_ZONE_PENDING_AI":
+                st.info(f"👀 {al['message']}")
             else:
                 st.success(f"🔔 {al['message']}")
 
@@ -407,9 +433,9 @@ def _render_live_radar_panel(
                 _render_local_daily_kline(
                     symbol=str(rr["代码"]),
                     name=str(rr.get("名称", "")),
-                    buy_price=float(pd.to_numeric(rr.get("AI参考买点", 0), errors="coerce") or 0),
-                    defense_price=float(pd.to_numeric(rr.get("AI防守位", 0), errors="coerce") or 0),
-                    target_price=float(pd.to_numeric(rr.get("AI止盈位", 0), errors="coerce") or 0),
+                    buy_price=float(pd.to_numeric(rr.get("AI动态买点", 0), errors="coerce") or 0),
+                    defense_price=float(pd.to_numeric(rr.get("AI动态防守", 0), errors="coerce") or 0),
+                    target_price=float(pd.to_numeric(rr.get("AI动态止盈", 0), errors="coerce") or 0),
                     days=120,
                 )
             if sel_rows != prev_watch_sel:
@@ -671,6 +697,84 @@ def _render_three_scenarios_tab() -> None:
                     )
                 if should_scroll_kline:
                     _scroll_to_anchor("s3-kline-anchor")
+
+    # === 独立子池：🧊 个股左侧双冰点（急杀错杀型 + 跌久波动窒息型，不依赖板块 4/4，带全市场批量共振闸门） ===
+    with st.expander("🧊 个股左侧双冰点（⚡急杀错杀3~5日 + 🧊跌久波动窒息5~10日 · 带批量共振防雷闸门）", expanded=False):
+        ic1, ic2, ic3 = st.columns([1.4, 1.8, 1.8])
+        if ic1.button("🧊 扫描全主板双冰点", type="primary", use_container_width=True, key="btn_scan_left_ice"):
+            with st.spinner("正在 0 积分扫描全主板 3,050+ 只个股左侧双冰点 + 共振闸门 + 排雷盾..."):
+                st.session_state["left_ice_res"] = scan_dual_left_icepoints(max_per_type=8, min_amt20_yi=1.5)
+        lres = st.session_state.get("left_ice_res")
+        if lres and lres.get("ok"):
+            ice_ok = bool(lres.get("ice_resonance"))
+            comp_ok = bool(lres.get("comp_resonance"))
+            ic2.info(
+                f"{'🟢' if ice_ok else '⏸️'} **⚡急杀错杀型共振**：`{lres.get('ice20_cnt', 0)}/10` 家"
+                f"（≥2.5分 `{lres.get('ice25_cnt', 0)}/3` 家）· {'已开闸可轻仓博3~5日反抽' if ice_ok else '未达共振·防个股独雷勿盲抄'}"
+            )
+            ic3.info(
+                f"{'🟢' if comp_ok else '⏸️'} **🧊波动窒息型共振**：`{lres.get('comp_cnt', 0)}/15` 家"
+                f" · {'已开闸可博5~10日波段' if comp_ok else '磨底蓄势中·等共振+5日不创新低'}"
+            )
+            ldf: pd.DataFrame = lres.get("df")
+            if ldf is not None and not ldf.empty:
+                l_cols = [
+                    "冰点类型", "共振状态", "symbol", "name", "所属板块", "核心得分", "现价",
+                    "涨跌(%)", "5日(%)", "20日(%)", "半年位(%)", "波幅比", "量比", "基本面", "选股理由",
+                ]
+                l_cols = [c for c in l_cols if c in ldf.columns]
+                ev_ice = st.dataframe(
+                    ldf[l_cols],
+                    use_container_width=True,
+                    hide_index=True,
+                    height=min(520, 48 + 36 * len(ldf)),
+                    on_select="rerun",
+                    selection_mode="multi-row",
+                    column_config={"选股理由": st.column_config.TextColumn("选股理由", width="large")},
+                    key="left_ice_df_sel",
+                )
+                sel_ice = (ev_ice.get("selection") or {}).get("rows") or []
+                if sel_ice:
+                    if st.button(f"📲 推送已选 ({len(sel_ice)}只) 到 AI 盯盘雷达", key="left_ice_push_btn"):
+                        sub_i = ldf.iloc[sel_ice]
+                        payload_i = [
+                            {
+                                "symbol": r["symbol"],
+                                "name": r["name"],
+                                "source_strategy": f"{r.get('冰点类型', '')} | {r.get('共振状态', '')}",
+                                "buy_price": float(r.get("分时均价") or r.get("现价") or 0),
+                                "defense_price": float(r.get("建议防守位") or 0),
+                                "target_price": float(r.get("第一止盈位") or 0),
+                                "watch_mode": "尾盘确认模式(14:45)",
+                                "risk_summary": str(r.get("选股理由") or ""),
+                            }
+                            for r in sub_i.to_dict(orient="records")
+                        ]
+                        cnt_i = push_to_watch_radar(payload_i)
+                        st.session_state.pop("latest_watch_df", None)
+                        st.success(f"已推送 {cnt_i} 只左侧冰点股至【🤖 实时 AI 盯盘雷达】！")
+                    ri = ldf.iloc[sel_ice[-1]]
+                    ia1, ia2 = st.columns([3.2, 1.4])
+                    ia1.caption(f"当前查看左侧冰点股：**{ri.get('name', '')} ({ri['symbol']})**")
+                    run_ai_ice = ia2.button(f"🤖 AI 分析 {ri.get('name', '')}", type="primary", use_container_width=True, key=f"ice_ai_btn_{ri['symbol']}")
+                    _render_ai_stock_diagnosis_panel(
+                        symbol=str(ri["symbol"]),
+                        name=str(ri.get("name", "")),
+                        row_context=ri.to_dict(),
+                        market_context=clk,
+                        key_prefix="ice",
+                        trigger_now=run_ai_ice,
+                    )
+                    _render_local_daily_kline(
+                        symbol=str(ri["symbol"]),
+                        name=str(ri.get("name", "")),
+                        buy_price=float(ri.get("分时均价") or ri.get("现价") or 0),
+                        defense_price=float(ri.get("建议防守位") or 0),
+                        target_price=float(ri.get("第一止盈位") or 0),
+                        days=120,
+                    )
+        else:
+            st.caption("💡 点击【🧊 扫描全主板双冰点】，实时监测全主板「⚡急杀错杀（T+5胜率79%）」与「🧊跌久波动窒息（T+10胜率73%）」两套独立左侧模型，未达批量共振时自动拦截防个股独雷。")
 
     # === 次级折叠：单策略精筛（平时不干扰主流程） ===
     with st.expander("🧪 高级：单策略精筛（研究实验室已发布策略）", expanded=False):
@@ -1172,13 +1276,186 @@ def _render_sentiment_anchor_tab() -> None:
     st.markdown("<div style='height: 60px;'></div>", unsafe_allow_html=True)
 
 
+def _render_anomaly_body(min_amt_yi: float, min_speed_pct: float, auto_scan: bool, auto_push_ign: bool) -> None:
+    """全主板异动扫描核心区域（支持手动一键扫描或局部定时巡航）."""
+    if auto_scan or ("anomaly_scan_res" not in st.session_state and st.session_state.get("anomaly_manual_trigger")):
+        st.session_state["anomaly_manual_trigger"] = False
+        with st.spinner("🚀 正在 0 积分并发扫描全沪深主板 3,100+ 只非 ST 标的..."):
+            st.session_state["anomaly_scan_res"] = scan_mainboard_anomalies(
+                min_amt_yi=min_amt_yi,
+                min_speed_pct=min_speed_pct,
+                exclude_limit_up=True,
+                max_per_type=12,
+                auto_push_ignition=auto_push_ign,
+            )
+
+    res = st.session_state.get("anomaly_scan_res")
+    if not res:
+        st.info("点击上方 **「🚀 立即扫全主板」** 或打开 **「🟢 开启自动巡航」**，约 2 秒即可捕获全主板 10cm 盘中异动（首波瞬时点火自动进入 AI 盯盘监控，回踩经 AI 分时二次确认后弹买入信号）。")
+        return
+    if not res.get("ok"):
+        st.error(res.get("error") or "异动扫描失败")
+        return
+
+    if res.get("auto_pushed"):
+        st.session_state.pop("latest_watch_df", None)
+        st.success(
+            "⚡ **首波瞬时点火已自动进入 AI 盯盘监控（等回踩二次确认后弹买入信号）**："
+            + " 、 ".join(res["auto_pushed"])
+        )
+
+    counts = res.get("counts") or {}
+    speed_hint = (
+        f" · 涨速对比间隔 `{res.get('prev_gap_sec', 0)}秒`"
+        if res.get("has_prev_frame")
+        else " · 💡 再点一次扫描或开启自动巡航，即可激活【⚡瞬时火箭点火】前后帧涨速捕捉"
+    )
+    st.caption(
+        f"📡 **{res.get('captured_at')}** | 已扫全主板 **{res.get('scanned_count', 0)} 只**（耗时 `{res.get('elapsed_sec', 0)}s`）"
+        f" | ⚡火箭 `{counts.get('⚡瞬时火箭点火', 0)}` · 🌊V反 `{counts.get('🌊深水V反/反核', 0)}` "
+        f"· 🔥放量 `{counts.get('🔥放量抢筹突破', 0)}` · 🛡️抗跌 `{counts.get('🛡️逆势抗跌走强', 0)}`{speed_hint}"
+    )
+
+    adf: pd.DataFrame = res.get("df")
+    if adf is None or adf.empty:
+        st.warning("当前盘口下暂无满足阈值的异动标的，可适当调低最低成交额或稍后再扫。")
+        return
+
+    cat_opt = st.radio(
+        "异动类型筛选",
+        options=["📋 全部异动", "⚡瞬时火箭点火", "🌊深水V反/反核", "🔥放量抢筹突破", "🛡️逆势抗跌走强"],
+        index=0,
+        horizontal=True,
+        label_visibility="collapsed",
+        key="anom_cat_radio",
+    )
+    view_df = adf.copy()
+    if cat_opt != "📋 全部异动":
+        view_df = view_df[view_df["异动类型"] == cat_opt].reset_index(drop=True)
+
+    if view_df.empty:
+        st.info(f"当前暂无【{cat_opt}】标的，可切换到「📋 全部异动」查看。")
+        return
+
+    show_cols = [
+        "异动类型", "symbol", "name", "所属板块", "20日板", "现价", "涨跌(%)",
+        "短线涨速(%)", "距低拉起(%)", "回踩买点", "建议防守位", "量比", "外盘(%)", "成交额(亿)", "异动摘要",
+    ]
+    show_cols = [c for c in show_cols if c in view_df.columns]
+    st.caption("💡 **点击任意异动股行**：自动跳到下方看本地 ECharts 日K线并支持一键 AI 诊断；勾选多只后可一键推送至 AI 盯盘雷达。")
+    ev = st.dataframe(
+        view_df[show_cols],
+        use_container_width=True,
+        hide_index=True,
+        height=min(620, 48 + 36 * len(view_df)),
+        on_select="rerun",
+        selection_mode="multi-row",
+        column_config={"异动摘要": st.column_config.TextColumn("异动摘要", width="large")},
+        key="anom_df_sel",
+    )
+    sel_rows = (ev.get("selection") or {}).get("rows") or []
+    prev_sel = st.session_state.get("anom_prev_sel", [])
+    added = [i for i in sel_rows if i not in prev_sel]
+    st.session_state["anom_prev_sel"] = list(sel_rows)
+
+    sel_syms = [str(view_df.iloc[i]["symbol"]) for i in sel_rows if 0 <= i < len(view_df)]
+    p1, p2 = st.columns([1.8, 3.2])
+    if p1.button(f"📲 推送已选 ({len(sel_syms)}只) 到 AI 盯盘雷达", type="primary", use_container_width=True, key="anom_push_btn"):
+        if not sel_syms:
+            st.warning("请先点击勾选至少 1 只异动标的。")
+        else:
+            sub = view_df[view_df["symbol"].isin(sel_syms)]
+            payload = []
+            for r in sub.to_dict(orient="records"):
+                payload.append({
+                    "symbol": r["symbol"],
+                    "name": r["name"],
+                    "source_strategy": f"全主板异动 | {r.get('异动类型', '')}",
+                    "buy_price": float(r.get("回踩买点") or r.get("分时均价") or r.get("现价") or 0),
+                    "defense_price": float(r.get("建议防守位") or 0),
+                    "target_price": float(r.get("第一止盈位") or 0),
+                    "watch_mode": "盘中实时盯盘",
+                    "risk_summary": str(r.get("异动摘要") or ""),
+                })
+            cnt = push_to_watch_radar(payload)
+            st.session_state.pop("latest_watch_df", None)
+            st.success(f"已推送 {cnt} 只异动股至【🤖 实时 AI 盯盘雷达】（均已开启防接飞刀 AI 分时二次确认）！")
+    p2.caption("⚠️ 异动追涨风险高：建议先推送到盯盘雷达，等回踩分时均价并经 AI 分时二次确认后再考虑低吸。")
+
+    # 本地 ECharts 日K + 一键 AI 分析
+    opts = {f"{r['name']} ({r['symbol']}) · {r['异动类型']}": r for r in view_df.to_dict(orient="records")}
+    opt_labels = list(opts.keys())
+    should_scroll = False
+    if added and 0 <= added[-1] < len(opt_labels):
+        st.session_state["anom_kline_pick"] = opt_labels[added[-1]]
+        should_scroll = True
+    elif st.session_state.get("anom_kline_pick") not in opts and opt_labels:
+        st.session_state["anom_kline_pick"] = opt_labels[0]
+
+    st.markdown("<div id='anom-kline-anchor'></div>", unsafe_allow_html=True)
+    with st.expander("📈 异动股本地日 K 线 & 🤖 一键 AI 深度诊断", expanded=True):
+        k1, k2, k3 = st.columns([2.2, 0.9, 1.3])
+        k_pick = k1.selectbox("当前查看异动标的", options=opt_labels, key="anom_kline_pick")
+        k_days = k2.selectbox("周期", options=[60, 90, 120, 250], index=2, format_func=lambda x: f"近 {x} 日", key="anom_kline_days")
+        kr = opts[k_pick]
+        k3.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+        run_ai_anom = k3.button(
+            f"🤖 AI 分析 {kr['name']}",
+            type="primary",
+            use_container_width=True,
+            key=f"anom_ai_btn_{kr['symbol']}",
+        )
+        _render_ai_stock_diagnosis_panel(
+            symbol=str(kr["symbol"]),
+            name=str(kr["name"]),
+            row_context=kr,
+            market_context=st.session_state.get("sector_clock_res"),
+            key_prefix="anom",
+            trigger_now=run_ai_anom,
+        )
+        _render_local_daily_kline(
+            symbol=str(kr["symbol"]),
+            name=str(kr["name"]),
+            buy_price=float(kr.get("分时均价") or kr.get("现价") or 0),
+            defense_price=float(kr.get("建议防守位") or 0),
+            target_price=float(kr.get("第一止盈位") or 0),
+            days=int(k_days),
+        )
+    if should_scroll:
+        _scroll_to_anchor("anom-kline-anchor")
+
+
+def _render_intraday_anomaly_tab() -> None:
+    """Tab 4：全沪深主板 10cm 实时盘中异动捕获雷达（0 积分、约 2 秒扫全市场，自动排除 ST/双创/北交所）."""
+    st.subheader("🚨 全沪深主板 10cm 实时异动雷达（3分钟首波点火 → 自动入监控 → 回踩AI二次确认弹买点）")
+    c1, c2, c3, c4, c5, c6 = st.columns([1.3, 1.3, 1.5, 1.0, 0.9, 0.9])
+    if c1.button("🚀 立即扫全主板", type="primary", use_container_width=True, key="anom_scan_now"):
+        st.session_state.pop("anomaly_scan_res", None)
+        st.session_state["anomaly_manual_trigger"] = True
+    auto_cruise = c2.toggle("🟢 自动巡航", value=False, key="anom_auto_cruise")
+    auto_push_ign = c3.toggle("⚡ 点火自动入监控", value=True, key="anom_auto_push_ign", help="首波瞬时点火一旦触发，自动按起爆腰部/均价设好回踩买点推入AI盯盘雷达")
+    interval_opt = c4.selectbox("巡航频率", ["每 15 秒", "每 20 秒", "每 30 秒"], index=0, disabled=not auto_cruise, key="anom_interval")
+    min_amt = c5.number_input("最小额(亿)", min_value=0.3, max_value=20.0, value=0.8, step=0.2, key="anom_min_amt")
+    min_spd = c6.number_input("点火涨速%", min_value=0.8, max_value=5.0, value=1.2, step=0.2, key="anom_min_spd")
+
+    run_every = {"每 15 秒": 15, "每 20 秒": 20, "每 30 秒": 30}[interval_opt] if auto_cruise else None
+    if run_every:
+        @st.fragment(run_every=run_every)
+        def _auto_anom_fragment():
+            _render_anomaly_body(float(min_amt), float(min_spd), auto_scan=True, auto_push_ign=auto_push_ign)
+        _auto_anom_fragment()
+    else:
+        _render_anomaly_body(float(min_amt), float(min_spd), auto_scan=False, auto_push_ign=auto_push_ign)
+
+
 def render_screener_and_watch() -> None:
     st.title("🎯 实战选股 & 🤖 AI 动态盯盘")
 
-    tab_s3, tab_sent, tab_watch = st.tabs([
+    tab_s3, tab_sent, tab_watch, tab_anom = st.tabs([
         "🎯 今日选股（3步极简）",
         "🧠 AI情绪与盘前锚定选股（12支）",
         "🤖 实时 AI 动态盯盘雷达",
+        "🚨 全主板异动雷达",
     ])
 
     with tab_s3:
@@ -1186,6 +1463,9 @@ def render_screener_and_watch() -> None:
 
     with tab_sent:
         _render_sentiment_anchor_tab()
+
+    with tab_anom:
+        _render_intraday_anomaly_tab()
 
     with tab_watch:
         st.subheader("AI 动态决策盯盘雷达（大盘 + 板块涨停梯队 + 日内分时形态 + 均线压力支撑）")
