@@ -1076,7 +1076,9 @@ def evaluate_anchors_and_sentiment_live(
                 "情绪加分": f"{rule_sc:+.1f}",
             })
 
-        sec_score = round(max(-15.0, min(30.0, sec_score)), 1)
+        # 按板块主推权重动态封顶锚定分：主推核心最高+30，普通观察支线封顶+16，弱市备选封顶+14（防冷门支线反客为主）
+        sec_cap = 30.0 if p_mult >= 1.2 else (14.0 if p_mult < 0.95 else 16.0)
+        sec_score = round(max(-15.0, min(sec_cap, sec_score)), 1)
         # 盘前未开盘时，对大神明确主推板块给一个温和先验提示分（+4），待 09:25 后自动转为实盘核验
         if not can_score_anchors and p_mult > 1.1:
             sec_score = 4.0
@@ -1084,7 +1086,6 @@ def evaluate_anchors_and_sentiment_live(
         # 汇总到对应 16 大标准主线（取最高/叠加并限制在 [-15, +30]）
         for th in m_themes:
             prev_s = theme_anchor_score.get(th, 0.0)
-            # 主推方向保留最强正面兑现，若出现严重背刺则下调
             if sec_score >= 0:
                 theme_anchor_score[th] = round(min(30.0, prev_s + sec_score), 1)
             else:

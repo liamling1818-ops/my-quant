@@ -161,15 +161,15 @@
     },
     {
       "factor_id": "Chip_Overhead_Ratio_20",
-      "name": "近20日成交额加权上方套牢筹码占比",
+      "name": "近20日成交额加权上方套牢筹码占比(日内区间分布版)",
       "category": "chip_and_structure",
       "status": "active",
       "direction": "lower_better",
-      "formula": "sum(amt_k for k in [t-20..t-1] if (H_k+L_k+C_k)/3 > C_t) / sum(amt_k)",
-      "code_refs": ["monitor/sector_clock.py:run_three_scenarios_scanner", "quant/historical_screener.py:_scan_v26_three_tier_pit"],
-      "default_params": {"window": 20, "right_side_max": 0.30, "active_rebound_max": 0.50},
-      "sweep_grid": {"right_side_max": [0.20, 0.30, 0.40], "active_rebound_max": [0.40, 0.50, 0.60]},
-      "empirical_findings": "2026-12-01对比：双汇发展套牢0.0%(T+5 +1.96%)，国电电力32.1%(-0.98%)，新和成48.2%(-3.83%)"
+      "formula": "sum(amt_k * clip((H_k - C_t)/(H_k - L_k), 0, 1)) / sum(amt_k)",
+      "code_refs": ["monitor/sector_clock.py:_calc_overhead_ratio_20", "monitor/sector_clock.py:run_unified_mode1_screener", "quant/historical_screener.py:_scan_v26_three_tier_pit"],
+      "default_params": {"window": 20, "right_side_max": 0.30, "active_rebound_max": 0.40},
+      "sweep_grid": {"right_side_max": [0.20, 0.30, 0.40], "active_rebound_max": [0.35, 0.40, 0.50]},
+      "empirical_findings": "升级为[Low,High]连续区间分布，避免回踩大阳腰部洗盘被单日重心一刀切误杀；同时对深回吐至起爆底仍精准拦截"
     },
     {
       "factor_id": "RightSide_Trend_Purity",
@@ -197,15 +197,15 @@
     },
     {
       "factor_id": "Explosive_Yin_Weak_To_Strong",
-      "name": "爆量分歧阴线次日该弱不弱(早盘弱转强)",
+      "name": "爆量分歧阴线次日该弱不弱(早盘竞价弱转强独立观察池)",
       "category": "intraday_reversal",
-      "status": "deprecated",
+      "status": "active",
       "direction": "boolean_signal",
-      "formula": "prev_day(amt>=2.5*amt20 & close<open & recent_zt) & today(-3%<=open_pct<=+2% & fast_turn_red_above_vwap)",
-      "code_refs": [],
-      "default_params": {"prev_amt_mult": 2.5, "open_pct_min": -3.0, "open_pct_max": 2.0},
-      "sweep_grid": {"prev_amt_mult": [2.0, 2.5, 3.0], "open_pct_min": [-4.0, -3.0, -2.0]},
-      "empirical_findings": "2023-2026纯主板10cm全样本证伪(n=10024)：收盘买T+1仅41.2%(-0.64%)、T+3仅38.1%(-1.22%)；高开弱转强(+0.5%~+4%,n=1485)开盘买T+1仍44.5%(-0.05%)，已淘汰归档"
+      "formula": "prev3_zt>=1 & close<open & vr5>=1.25 & ret1 in [-6.5,2.0] & close>=ma20*0.98 -> next_open_pct in [-3.5,-0.5] or [2.5,6.0]",
+      "code_refs": ["monitor/sector_clock.py:run_unified_mode1_screener", "app/views/unified_screener_panels.py:render_mode1_unified_panel"],
+      "default_params": {"vr5_min": 1.25, "open_low_min": -3.5, "open_low_max": -0.5, "open_high_min": 2.5, "open_high_max": 6.0},
+      "sweep_grid": {"vr5_min": [1.2, 1.35, 1.6]},
+      "empirical_findings": "2024-2026全样本实证：阴线当日收盘买(T+5 -1.72%)与次日尾盘追(-2.75%)确认大亏；唯一正溢价区间为次日09:25小低开(-3.5%~-0.5%)开盘买(当日收盘+0.63%~+0.85%,胜52%~56%,T+1正溢价)及高开(+2.5%~+6%)(OOS T+1 +0.88%)，已以独立早盘观察池落地并严禁拿成5日波段"
     },
     {
       "factor_id": "Yesterday_ZT_Premium",
@@ -338,6 +338,78 @@
       "default_params": {"weight": 4.0},
       "sweep_grid": {"weight": [2.0, 4.0, 6.0]},
       "empirical_findings": "2023-2024 IS 5日IC +0.0600，2025-2026 OOS 5日IC +0.0535 (ICIR +0.363)，低位放量砸不动=吸收加分、高位放量涨不动=派发扣分，已正式接入主选股排序"
+    },
+    {
+      "factor_id": "Intraday_U_Curve_RVOL",
+      "name": "日内U型真实成交占比量比折算",
+      "category": "volume_price",
+      "status": "active",
+      "direction": "calibration",
+      "formula": "amt_now / interp_u_curve(trade_minutes) / avg_amt5",
+      "code_refs": ["monitor/sector_clock.py:_estimate_intraday_u_frac"],
+      "default_params": {"min15_frac": 0.18, "min30_frac": 0.28, "noon_frac": 0.58},
+      "sweep_grid": {},
+      "notes": "替代线性mins/240，消除早盘前15分钟虚高3倍假天量比（如12-28野马电池9.5x失真），同步恢复早盘1B低吸出票"
+    },
+    {
+      "factor_id": "Sector_Intraday_Reflow",
+      "name": "板块热度持续性×大部队共识与盘中分歧回流",
+      "category": "sector_resonance",
+      "status": "active",
+      "direction": "boolean_gate_and_boost",
+      "formula": "super_hot_theme(zt_density10>=12% | zt10>=35 | elastic) & (burst | (vwap_ratio>=0.55 & rebound>=1.8%)) OR branch(zt>=3 & zb<25% & avg_pct>=0.6% & vwap_ratio>=0.55)",
+      "code_refs": ["monitor/sector_clock.py:run_three_scenarios_scanner", "quant/historical_screener.py:_scan_v26_three_tier_pit"],
+      "default_params": {"super_density_min": 12.0, "reflow_vwap_min": 0.55, "branch_avg_pct_min": 0.6},
+      "sweep_grid": {"branch_avg_pct_min": [0.5, 0.6, 1.0], "reflow_vwap_min": [0.5, 0.55, 0.65]},
+      "empirical_findings": "33,936笔2024-2026实证：板块大部队绿/弱(<+0.5%)的伪强板2026样本外T+2大亏率13.8%、T+5均益-1.36%，大部队翻红齐涨大亏率骤降至6.2%"
+    },
+    {
+      "factor_id": "Dynamic_Sector_Attack_Score",
+      "name": "盘中动态资金进攻方向探测与活跃/形态优中选优",
+      "category": "sector_resonance",
+      "status": "active",
+      "direction": "higher_better",
+      "formula": "Step1: Top2(seal_force + low_open_rebound_force + heat_capacity >= 28); Step2: (vs_vwap>=0 & fade<=1.8% & hold_MA5_or_MA20) & (hot_active_zt60 | nice_trend_shape_overhead<=30%) ranked by attack_momentum + chip_stretch_value",
+      "code_refs": ["monitor/sector_clock.py:run_three_scenarios_scanner", "quant/historical_screener.py:_scan_v26_three_tier_pit", "app/views/live_screener_watch.py:_render_three_scenarios_tab"],
+      "default_params": {"min_attack_score": 28.0, "max_attack_dirs": 2, "max_fade_pct": 1.8, "auto_refresh_sec": 60},
+      "sweep_grid": {"min_attack_score": [24.0, 28.0, 32.0], "max_attack_dirs": [1, 2, 3]},
+      "empirical_findings": "废除静态多条件堆砌与死板时间节点，随时点击或1分钟自动刷新动态捕获封板抢筹与低开暴力拉回两类资金进攻，方向内只留近60日有涨停/活跃股性或干净多头漂亮形态标的"
+    },
+    {
+      "factor_id": "Fishing_Wick_Trap",
+      "name": "惯性钓鱼长上影与高位放量出货庄股拦截",
+      "category": "chip_and_structure",
+      "status": "active",
+      "direction": "boolean_veto",
+      "formula": "(wick55_cnt_15d >= 3) | (vp_corr20 <= -0.45 & pos60 >= 70%)",
+      "code_refs": ["monitor/sector_clock.py:run_three_scenarios_scanner", "quant/historical_screener.py:_scan_v26_three_tier_pit"],
+      "default_params": {"wick_ratio": 0.55, "wick_cnt_15d": 3, "vp_corr_floor": -0.45, "pos60_floor": 70.0},
+      "sweep_grid": {"wick_cnt_15d": [2, 3, 4], "vp_corr_floor": [-0.35, -0.45, -0.55]},
+      "empirical_findings": "33,936笔实证：命中该特征标的T+2大亏率翻倍(IS 7.7% vs 3.9%, OOS 11.7% vs 7.6%)，精准拦截12-28野马电池跌停案"
+    },
+    {
+      "factor_id": "Mode1_Unified_V2_Ranker",
+      "name": "模式一日K优质股V2实证100分排序与盘中验真修正",
+      "category": "multi_factor_ranker",
+      "status": "active",
+      "direction": "higher_better",
+      "formula": "0.60*(0.50*VP_Golden+0.28*Ret_Signed_Amt_20+0.22*VSA) + 0.25*Shape_Shrink_Support + 0.15*LowPos_Chip_Mem + Intraday_Verify_Delta(-25..+10)",
+      "code_refs": ["monitor/sector_clock.py:run_unified_mode1_screener", "monitor/sector_clock.py:compute_dynamic_sector_clock", "app/views/unified_screener_panels.py:render_mode1_unified_panel"],
+      "default_params": {"w_vp": 0.60, "w_shape": 0.25, "w_chip": 0.15, "verify_broken_delta": -25.0, "tp1_pct": 7.0, "dual_ice_bonus": 4.0, "max_per_theme": 2},
+      "sweep_grid": {"w_vp": [0.50, 0.60, 0.70], "tp1_pct": [6.5, 7.0, 8.5]},
+      "empirical_findings": "2024-2026严格PIT四层闭环(校准第一层+V2排序+分批止盈50%/保本移动止损)连续三年全正：2024 +27.97%/2025 +19.48%/2026熊市+17.91%，三年总计+80.29%(基准+14.56%)、最大回撤-15.66%、夏普+1.33、盈亏比1.87；已融合💎板块4维冰点与🧊个股周期冰点双轨(+4分双冰点共振)及同板块<=2只上限"
+    },
+    {
+      "factor_id": "Bear_Overhead_Wyckoff_DryUp",
+      "name": "阴量真套牢×威科夫缩量锁仓洗盘认证",
+      "category": "chip_and_structure",
+      "status": "active",
+      "direction": "higher_better",
+      "formula": "bear_ov20 = sum(amt_k * clip((H_k-C_t)/(H_k-L_k),0,1) * (1.0 if bear_or_wick45 else 0.30))/sum(amt_k); wyckoff_washout = (bear_ov20<=35%) & (amt/max_amt10<=0.45)",
+      "code_refs": ["monitor/sector_clock.py:_calc_bear_overhead_ratio_20", "monitor/sector_clock.py:run_unified_mode1_screener"],
+      "default_params": {"bull_bar_weight": 0.30, "bear_ov_wash_max": 35.0, "dryup_ratio_max": 0.45, "extreme_bear_ov_pen": 5.0},
+      "sweep_grid": {"bull_bar_weight": [0.20, 0.30, 0.40], "dryup_ratio_max": [0.35, 0.45, 0.55]},
+      "empirical_findings": "86,680笔2024-2026全主板严格PIT实证：废除静态套牢<=40%一刀切后，深回踩主力锁仓真洗盘(bear_ov<=35%&dryup<=40%)在2025-2026 OOS胜率45.7%全场最高(T+5 -0.01%)，2024 IS精选胜率46.8%全场最高，避免错杀黄金坑深洗盘"
     }
   ]
 }

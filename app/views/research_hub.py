@@ -244,12 +244,13 @@ def _render_time_machine_tab() -> None:
 
     # 核心参数栏
     strategies = list_published_strategies(only_enabled=True)
-    mode_options = ["🎯 V2.6 纯主板三层分池主线选股（实盘同款）"] + [
-        f"📦 单策略：{s['name']}" for s in strategies
-    ]
+    mode_options = [
+        "🌟 新版模式一 V2（日K优序 Top 8 · 威科夫洗盘 + 🐉妖股弱转强 · 实盘同款）",
+        "🎯 旧版 V2.6 三层分池（含早盘动态进攻 · 对照保留）",
+    ] + [f"📦 单策略：{s['name']}" for s in strategies]
     label_to_sid = {f"📦 单策略：{s['name']}": s["strategy_id"] for s in strategies}
 
-    c1, c2, c3, c4, c5, c6 = st.columns([1.05, 1.85, 1.05, 0.75, 0.85, 1.05])
+    c1, c2, c3, c4, c5, c6 = st.columns([1.05, 1.95, 1.05, 0.75, 0.80, 1.00])
     picked_date = c1.date_input(
         "选择历史日期 (T日)",
         min_value=min_d,
@@ -266,23 +267,27 @@ def _render_time_machine_tab() -> None:
         help="尾盘选股推荐「T日尾盘收盘买入」；盘后选股次日买推荐「T+1日开盘竞价买入」",
     )
     cost_pct = c4.number_input("双边费率(%)", min_value=0.0, max_value=1.0, value=0.25, step=0.05, key="tm_cost")
-    per_limit = c5.number_input("每池条数", min_value=2, max_value=20, value=6, step=2, key="tm_limit")
+    per_limit = c5.number_input("精选条数", min_value=4, max_value=16, value=8, step=2, key="tm_limit")
     max_stretch_z = c6.number_input(
         "控高上限 Z",
-        min_value=1.0, max_value=2.6, value=1.8, step=0.1, key="tm_max_z",
-        help="个股自适应拉伸度 Stretch_Z 上限（越低越严控追高，默认 1.8）",
+        min_value=1.0, max_value=2.6, value=1.5, step=0.1, key="tm_max_z",
+        help="个股自适应拉伸度 Stretch_Z 上限（模式一 V2 推荐默认 1.5）",
     )
 
     run_tm = st.button("⏪ 穿越到该日 · 无未来函数选股并开卷验证", type="primary", width="stretch", key="tm_run_btn")
 
     if run_tm:
-        is_v26 = picked_mode_lbl.startswith("🎯")
-        sid = None if is_v26 else label_to_sid.get(picked_mode_lbl)
+        if picked_mode_lbl.startswith("🌟"):
+            mode_arg, sid = "mode1_v2", None
+        elif picked_mode_lbl.startswith("🎯"):
+            mode_arg, sid = "v26_three_tier", None
+        else:
+            mode_arg, sid = "published_strategy", label_to_sid.get(picked_mode_lbl)
         buy_mode = "t_close" if "T日尾盘" in buy_opt else "t1_open"
         with st.spinner(f"正在严格截断至 {picked_date.isoformat()} 运行零未来函数选股，并核对 T+1~T+5 复权走势..."):
             tm_res = run_historical_time_machine(
                 as_of_date=picked_date.isoformat(),
-                mode="v26_three_tier" if is_v26 else "published_strategy",
+                mode=mode_arg,
                 strategy_id=sid,
                 max_per_scene=int(per_limit),
                 top_n=int(per_limit),
@@ -312,15 +317,7 @@ def _render_time_machine_tab() -> None:
         ms = clk.get("market_summary") or {}
         clk_df: pd.DataFrame = clk.get("clock_df", pd.DataFrame())
         top3 = clk_df[clk_df["_is_active"]]["主线板块"].head(3).tolist() if not clk_df.empty else []
-        mkt_score = float(clk.get("mkt_score", 50.0) or 50.0)
-        slots = int(clk.get("allowed_slots", 4))
-        gate_txt = (
-            f"⚡ {mkt_score:.0f}分·弱市修复(限T+2)" if (clk.get("weak_rebound") and mkt_score < 60.0)
-            else (
-                f"🟠 {mkt_score:.0f}分·冰点蓄势" if (slots == 0 and clk.get("bottom_ready"))
-                else (f"🔴 {mkt_score:.0f}分·0仓关闸" if slots == 0 else (f"🟡 {mkt_score:.0f}分·限2仓" if slots <= 2 else f"🟢 {mkt_score:.0f}分·满4仓"))
-            )
-        )
+        gate_txt = str(clk.get("gate_label") or f"🟡 {float(clk.get('mkt_score', 50.0) or 50.0):.0f}分·震荡防守")
         e1, e2, e3, e4 = st.columns([1.3, 1.3, 1.7, 1.7])
         with e1.container(border=True):
             st.caption(f"🚦 {res_dt} 当日大盘闸门")
@@ -360,9 +357,19 @@ def _render_time_machine_tab() -> None:
     k5.metric("T+5 扣费均益", _fmt_pct(perf.get("t5_avg")), delta=f"超额300 {alpha5:+.2f}%" if alpha5 is not None else None)
     k6.metric("5日均最大回撤", _fmt_pct(perf.get("max_dd_avg")), delta=f"5日均冲高 {_fmt_pct(perf.get('t5_hi_avg'))}" if perf.get("t5_hi_avg") is not None else None)
 
-    # 3. 分池筛选（V2.6 模式时启用）
+    # 3. 分池 / 标签筛选
     view_df = df_out.copy()
-    if tm_res.get("mode") == "v26_three_tier" and "选股分层" in view_df.columns:
+    if tm_res.get("mode") == "mode1_v2" and "选股分层" in view_df.columns:
+        tag_pick = st.radio(
+            "标签筛选",
+            options=["📋 全部优序 Top", "🔥活跃回踩", "📐多头蓄势", "💎板块冰点", "🧊个股冰点"],
+            horizontal=True,
+            label_visibility="collapsed",
+            key="tm_m1_tag_radio",
+        )
+        if tag_pick != "📋 全部优序 Top":
+            view_df = view_df[view_df["选股分层"] == tag_pick]
+    elif tm_res.get("mode") == "v26_three_tier" and "选股分层" in view_df.columns:
         f1, f2 = st.columns([3.2, 1.3])
         tier_pick = f1.radio(
             "分池筛选",
@@ -388,7 +395,7 @@ def _render_time_machine_tab() -> None:
     # 4. 交互式选股 + 后验收益明细表
     display_cols = [
         c for c in [
-            "选股分层", "symbol", "name", "主线板块", "买入场景",
+            "选股分层", "优序分", "symbol", "name", "主线板块", "活跃底牌", "买入场景",
             "T日收盘", "T日涨跌(%)", "拉伸Z", "成交状态",
             "T+1开盘(%)", "T+1最高(%)", "T+1收盘(%)",
             "T+2最高(%)", "T+2净收益(%)", "T+3净收益(%)",
@@ -437,6 +444,24 @@ def _render_time_machine_tab() -> None:
             pre_days=int(pre_d),
             post_days=int(post_d),
         )
+
+    # 6. 独立子表：🐉 妖股弱转强（严格按 T+1 开盘价买入开卷验证）
+    ddf_tm: pd.DataFrame = tm_res.get("dragon_df", pd.DataFrame())
+    if tm_res.get("mode") == "mode1_v2" and ddf_tm is not None and not ddf_tm.empty:
+        st.divider()
+        dperf = tm_res.get("dragon_perf") or {}
+        st.markdown(
+            f"#### 🐉 独立早盘观察池：妖股弱转强开卷验证（严格按 T+1 开盘买入 · T+1 胜率 `{_fmt_pct(dperf.get('t1_wr'), False)}` · 均益 `{_fmt_pct(dperf.get('t1_avg'))}`）"
+        )
+        st.caption("💡 实证铁律：重点盯 **T+1 开盘 `-3.5%~-0.5%` 小低开该弱不弱** 或 **`+2.5%~+6%` 高开弱转强**，仅博 T+1 溢价，不拿 5 日波段。")
+        d_cols = [
+            c for c in [
+                "symbol", "name", "主线板块", "近3日板/60日板", "T日分歧阴线", "T日收盘",
+                "成交状态", "T+1开盘(%)", "T+1最高(%)", "T+1收盘(%)", "T+2净收益(%)", "选股理由",
+            ]
+            if c in ddf_tm.columns
+        ]
+        st.dataframe(ddf_tm[d_cols], width="stretch", hide_index=True, height=min(300, 48 + 38 * len(ddf_tm)))
 
 
 def _render_factor_lab_tab() -> None:
