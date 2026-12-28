@@ -34,6 +34,7 @@ from monitor.zt_summary import STANDARD_THEMES
 
 NEWS_BRIEF_BASE_URL = "https://daily-news-brief-theta.vercel.app"
 PREMARKET_PLAN_FILE = BASE_DIR / "data" / "premarket_anchor_plan.json"
+CATALYST_POOL_FILE = BASE_DIR / "data" / "catalyst_watch_pool.json"
 _NEWS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _STOCK_MAP_CACHE: tuple[float, dict[str, tuple[str, str]]] | None = None
 
@@ -103,6 +104,7 @@ SECTOR_TO_THEMES_RULES: list[tuple[str, tuple[str, ...], list[str]]] = [
 
 # 预置用户 2026-12-28 周一盘前战略，开箱即可直接看拆解和实时早盘核验
 DEFAULT_PREMARKET_TEXT = """跨年龙12月28号周一盘前战略（必看）
+全市场情绪先锋：格尔软件，全市场情绪温度10度。支撑位，3528，3495压力位，3590，3606
 跨年龙顺还是逆。不重要的。
 跨年龙的条件第一：辨识度排第一
 第二：跨年龙最怕就是名牌，有预期差的才容易成。周一周二周三周四。4天，一定要让自己的票被议论成跨年。
@@ -492,11 +494,49 @@ def _parse_min_needed(text: str, total_stocks: int, is_group_any: bool) -> int:
     return min(total_stocks, 2)
 
 
+def _parse_market_anchor(full_clean: str, stock_idx: dict[str, tuple[str, str]]) -> dict[str, Any]:
+    """从盘前策略提取「全市场情绪先锋 + 情绪温度 + 上证指数支撑位/压力位」大盘总锚定."""
+    pioneer: dict[str, str] | None = None
+    m_pio = re.search(r"(?:全市场)?情绪先锋[：: ]*([^\s，,。；;（(]+)", full_clean)
+    if m_pio:
+        pio_seg = m_pio.group(1)
+        stks = _find_stocks_in_line(pio_seg, stock_idx)
+        if stks:
+            pioneer = stks[0]
+
+    premarket_temp: float | None = None
+    m_tmp = re.search(r"情绪温度[：: ]*(\d+(?:\.\d+)?)\s*度?", full_clean)
+    if m_tmp:
+        premarket_temp = float(m_tmp.group(1))
+
+    supports: list[float] = []
+    m_sup = re.search(r"支撑位[：:，, ]*([\d.,，、/\s]+)", full_clean)
+    if m_sup:
+        nums = [float(x) for x in re.findall(r"\d{4}(?:\.\d+)?", m_sup.group(1))]
+        supports = sorted(set(nums), reverse=True)[:3]  # 降序：第1支撑(近) -> 第2强支撑(深)
+
+    resistances: list[float] = []
+    m_res = re.search(r"压力位[：:，, ]*([\d.,，、/\s]+)", full_clean)
+    if m_res:
+        nums = [float(x) for x in re.findall(r"\d{4}(?:\.\d+)?", m_res.group(1))]
+        resistances = sorted(set(nums))[:3]  # 升序：第1压力(近) -> 第2强压(高)
+
+    return {
+        "index_symbol": "000001.SH",
+        "index_name": "上证指数",
+        "pioneer": pioneer,
+        "premarket_temp": premarket_temp,
+        "supports": supports,
+        "resistances": resistances,
+    }
+
+
 def _parse_premarket_local(raw_text: str) -> dict[str, Any]:
     """高精度本地确定性盘前策略拆解器（针对淘股吧/游资盘前锚定文体深度优化）."""
     lines = _clean_premarket_text(raw_text)
     stock_idx = _load_stock_name_index()
     full_clean = "\n".join(lines)
+    market_anchor = _parse_market_anchor(full_clean, stock_idx)
 
     # 提取大盘/纪律要点
     market_notes: list[str] = []
@@ -655,6 +695,7 @@ def _parse_premarket_local(raw_text: str) -> dict[str, Any]:
     # 收集全篇提到的核心辨识度股票池
     all_named = _find_stocks_in_line(full_clean, stock_idx)
     return {
+        "market_anchor": market_anchor,
         "market_notes": market_notes[:5],
         "discipline_notes": discipline_notes[:6],
         "sector_anchors": sector_anchors,
@@ -793,7 +834,12 @@ def evaluate_anchors_and_sentiment_live(
         else ("🧪 盘前模拟演练模式（使用上一交易日收盘快照）" if simulate_prev_close else "🕒 盘前未开盘（09:25 竞价后自动实时核验锚定；当前仅生效新闻催化分）")
     )
     sector_anchors = plan.get("sector_anchors") or []
-    all_syms: list[str] = []
+    market_anchor = plan.get("market_anchor") or {}
+    idx_sym = str(market_anchor.get("index_symbol") or "000001.SH")
+    pioneer = market_anchor.get("pioneer") or {}
+    all_syms: list[str] = [idx_sym]
+    if pioneer.get("symbol") and pioneer["symbol"] not in all_syms:
+        all_syms.append(pioneer["symbol"])
     for sec in sector_anchors:
         for e in sec.get("etfs") or []:
             if e not in all_syms:
@@ -805,6 +851,92 @@ def evaluate_anchors_and_sentiment_live(
                     all_syms.append(sym)
 
     snaps = fetch_tencent_realtime_snapshots(all_syms) if all_syms else {}
+
+    # 0. 大盘支撑/压力破位判定 + 全市场情绪先锋实时评估
+    idx_sp = snaps.get(idx_sym, {})
+    idx_now = float(idx_sp.get("Now", 0) or 0)
+    idx_pre = float(idx_sp.get("LastClose", 0) or 0)
+    idx_low = float(idx_sp.get("Min", 0) or 0)
+    idx_pct = round((idx_now / idx_pre - 1.0) * 100.0, 2) if (idx_now > 0 and idx_pre > 0) else None
+    supports = [float(x) for x in (market_anchor.get("supports") or [])]
+    resistances = [float(x) for x in (market_anchor.get("resistances") or [])]
+    sup1 = supports[0] if len(supports) >= 1 else None
+    sup2 = supports[1] if len(supports) >= 2 else None
+    res1 = resistances[0] if len(resistances) >= 1 else None
+    res2 = resistances[1] if len(resistances) >= 2 else None
+
+    index_level = "normal"  # "severe_break" | "support_break" | "box" | "breakout" | "premarket"
+    if not can_score_anchors:
+        index_status = f"🕒 盘前待开盘（昨收 {idx_now:.2f}）" if idx_now > 0 else "🕒 盘前待开盘"
+        index_action = f"09:25 竞价后实时盯紧支撑 {supports or '—'} / 压力 {resistances or '—'}"
+        index_level = "premarket"
+    elif idx_now > 0:
+        if sup2 is not None and idx_now < sup2:
+            index_status = f"🚨 严重破位！跌破强支撑 {sup2:.0f}（现 {idx_now:.2f}）"
+            index_action = "大盘有效击穿第二支撑位，严禁追高，优先防守/控仓观望，仅看逆指数抱团或等午后底部结构"
+            index_level = "severe_break"
+        elif sup1 is not None and idx_now < sup1:
+            index_status = f"⚠️ 跌破第一支撑 {sup1:.0f}（现 {idx_now:.2f}，距强撑 {idx_now - (sup2 or sup1):+.1f}点）"
+            index_action = "大盘失守第一支撑，收缩仓位、禁追高位股，聚焦逆势核心或等待企稳反抽"
+            index_level = "support_break"
+        elif res2 is not None and idx_now >= res2:
+            index_status = f"🚀 突破强压力 {res2:.0f}（现 {idx_now:.2f}）"
+            index_action = "大盘强势突破上方强压，积极顺势做多兑现主线与高辨识度核心"
+            index_level = "breakout"
+        elif res1 is not None and idx_now >= res1:
+            index_status = f"🔥 突破第一压力 {res1:.0f}（现 {idx_now:.2f}）"
+            index_action = "大盘转强突破第一压制，关注顺指数主线与形态新高票"
+            index_level = "breakout"
+        else:
+            dist_s1 = f"距支撑{sup1:.0f}还有+{idx_now - sup1:.1f}点" if sup1 else ""
+            dist_r1 = f"距压力{res1:.0f}差{res1 - idx_now:.1f}点" if res1 else ""
+            index_status = f"🟡 区间震荡未破位（现 {idx_now:.2f}）"
+            index_action = " / ".join(x for x in [dist_s1, dist_r1] if x) or "未破支撑，按板块锚定兑现度优中选优"
+            index_level = "box"
+    else:
+        index_status = "⏳ 暂未获取指数盘口"
+        index_action = "点击刷新重测"
+
+    # 盘中最低价是否曾经破位（防盘中下探破位反抽漏看）
+    intraday_touched_break = bool(can_score_anchors and idx_low > 0 and sup1 is not None and idx_low < sup1 and idx_now >= sup1)
+    if intraday_touched_break:
+        index_action = f"盘中曾下探 {idx_low:.2f} 破 {sup1:.0f} 后拉回（回踩承接） | " + index_action
+
+    pio_eval: dict[str, Any] = {"name": pioneer.get("name") or "未配置", "symbol": pioneer.get("symbol") or ""}
+    if pioneer.get("symbol"):
+        psp = snaps.get(pioneer["symbol"], {})
+        p_now = float(psp.get("Now", 0) or 0)
+        p_pre = float(psp.get("LastClose", 0) or 0)
+        p_pct = round((p_now / p_pre - 1.0) * 100.0, 2) if (p_now > 0 and p_pre > 0) else None
+        pio_eval["now"] = p_now
+        pio_eval["pct"] = p_pct
+        if not can_score_anchors:
+            pio_eval["status"] = f"🕒 盘前待核验（昨收 {p_now:.2f}）" if p_now > 0 else "🕒 盘前待核验"
+        elif p_pct is None:
+            pio_eval["status"] = "⏳ 待开盘"
+        elif p_pct >= 9.4:
+            pio_eval["status"] = f"🚀 先锋封板({p_pct:+.2f}%) · 情绪强修复"
+        elif p_pct >= 3.0:
+            pio_eval["status"] = f"🔥 先锋走强({p_pct:+.2f}%) · 情绪偏暖"
+        elif p_pct > -4.0:
+            pio_eval["status"] = f"🟡 先锋震荡({p_pct:+.2f}%) · 情绪中性"
+        else:
+            pio_eval["status"] = f"🚨 先锋大跌({p_pct:+.2f}%) · 情绪核按预警"
+
+    market_anchor_eval = {
+        "index_name": market_anchor.get("index_name") or "上证指数",
+        "index_symbol": idx_sym,
+        "index_now": idx_now,
+        "index_pct": idx_pct,
+        "index_low": idx_low,
+        "supports": supports,
+        "resistances": resistances,
+        "index_level": index_level,
+        "index_status": index_status,
+        "index_action": index_action,
+        "premarket_temp": market_anchor.get("premarket_temp"),
+        "pioneer": pio_eval,
+    }
     zt_pools = {}
     try:
         zt_pools = fetch_shortline_pools()
@@ -1013,6 +1145,7 @@ def evaluate_anchors_and_sentiment_live(
         "captured_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "is_live_session": is_live_session,
         "session_note": session_note,
+        "market_anchor_eval": market_anchor_eval,
         "sector_eval_df": sector_eval_df,
         "rule_detail_df": pd.DataFrame(rule_detail_rows),
         "theme_bonus_map": theme_bonus_map,
@@ -1020,3 +1153,165 @@ def evaluate_anchors_and_sentiment_live(
         "anchor_boost_symbols": anchor_boost_symbols,
         "boosted_themes": [th for th, sc in sorted(theme_bonus_map.items(), key=lambda x: x[1], reverse=True) if sc > 0],
     }
+
+
+# ==============================================================================
+# 4. 特殊利好重点监控股票池（独立持久化 + 0 积分实时盘口追踪）
+# ==============================================================================
+
+DEFAULT_CATALYST_POOL: list[dict[str, Any]] = [
+    {"symbol": "603232.SH", "name": "格尔软件", "catalyst": "网安/量子利好", "tier": "1️⃣ 情绪先锋", "z": 1.53, "overhead": 0.0, "avg5_yi": 10.5, "note": "全市场情绪先锋·零套牢·看开盘秒板带情绪"},
+    {"symbol": "002104.SZ", "name": "恒宝股份", "catalyst": "网安/量子利好", "tier": "1️⃣ 连板风向", "z": 2.87, "overhead": 0.0, "avg5_yi": 15.0, "note": "3板最高龙·09:45前看晋级4板(锚定用)"},
+    {"symbol": "002212.SZ", "name": "天融信", "catalyst": "网安/量子利好", "tier": "1️⃣ 连板风向", "z": 2.70, "overhead": 0.0, "avg5_yi": 10.0, "note": "2板核心中军·09:45前看晋级3板(锚定用)"},
+    {"symbol": "603138.SH", "name": "海量数据", "catalyst": "网安/量子利好", "tier": "1️⃣ 梯队风向", "z": 0.98, "overhead": 9.0, "avg5_yi": 2.6, "note": "首板低位Z=0.98·1进2梯队性价比高"},
+    {"symbol": "600120.SH", "name": "浙江东方", "catalyst": "网安/量子利好", "tier": "1️⃣ 梯队风向", "z": 1.00, "overhead": 27.0, "avg5_yi": 6.0, "note": "首板低位Z=1.00·形态健康"},
+    {"symbol": "003040.SZ", "name": "楚天龙", "catalyst": "网安/量子利好", "tier": "2️⃣ 重点实战", "z": 1.01, "overhead": 31.0, "avg5_yi": 10.0, "note": "✅健康无长阴·Z=1.01不透支·看分歧承接或放量突破"},
+    {"symbol": "600536.SH", "name": "中国软件", "catalyst": "网安/量子利好", "tier": "2️⃣ 重点实战", "z": 0.63, "overhead": 36.0, "avg5_yi": 6.8, "note": "✅健康·缩量十字星蓄势·早盘+0.8%~+3.8%放量即标准场景2"},
+    {"symbol": "000997.SZ", "name": "新大陆", "catalyst": "网安/量子利好", "tier": "2️⃣ 重点实战", "z": 0.91, "overhead": 3.0, "avg5_yi": 3.8, "note": "✅健康·头顶仅3%零套牢·稳健右侧趋势"},
+    {"symbol": "600446.SH", "name": "金证股份", "catalyst": "网安/量子利好", "tier": "2️⃣ 重点实战", "z": 1.88, "overhead": 0.0, "avg5_yi": 6.5, "note": "✅健康·头顶0%套牢·Z略偏热忌追高仅看回踩低吸"},
+    {"symbol": "002268.SZ", "name": "电科网安", "catalyst": "网安/量子利好", "tier": "3️⃣ 压制待破", "z": 1.82, "overhead": 10.0, "avg5_yi": 35.0, "note": "⚠️带长阴压制·54亿大中军·等放量过前高再看"},
+    {"symbol": "601360.SH", "name": "三六零", "catalyst": "网安/量子利好", "tier": "3️⃣ 压制待破", "z": 1.61, "overhead": 23.0, "avg5_yi": 20.0, "note": "⚠️带长阴压制·看能否放量站稳均价反包"},
+    {"symbol": "002017.SZ", "name": "东信和平", "catalyst": "网安/量子利好", "tier": "3️⃣ 压制待破", "z": 2.14, "overhead": 13.0, "avg5_yi": 25.0, "note": "⚠️带长阴压制·Z=2.14偏高·只看不追"},
+    {"symbol": "002439.SZ", "name": "启明星辰", "catalyst": "网安/量子利好", "tier": "⚠️ 解禁风向", "z": 2.19, "overhead": 0.0, "avg5_yi": 15.0, "note": "🚨30日解禁红线·只看板块情绪风向不主买"},
+    {"symbol": "003029.SZ", "name": "吉大正元", "catalyst": "网安/量子利好", "tier": "⚠️ 解禁风向", "z": 1.12, "overhead": 7.0, "avg5_yi": 9.0, "note": "🚨30日解禁红线·只看板块情绪风向不主买"},
+]
+
+
+def load_catalyst_pool(path: Path = CATALYST_POOL_FILE) -> list[dict[str, Any]]:
+    """加载特殊利好重点监控池（首次自动初始化今日网安/量子利好池）."""
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, list) and data:
+                return data
+        except Exception:
+            pass
+    save_catalyst_pool(DEFAULT_CATALYST_POOL, path=path)
+    return list(DEFAULT_CATALYST_POOL)
+
+
+def save_catalyst_pool(items: list[dict[str, Any]], path: Path = CATALYST_POOL_FILE) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def add_to_catalyst_pool(
+    new_items: list[dict[str, Any]],
+    path: Path = CATALYST_POOL_FILE,
+) -> list[dict[str, Any]]:
+    """增量合并添加标的到特殊利好监控池（按 symbol 去重更新）."""
+    cur = load_catalyst_pool(path)
+    idx_map = {str(x["symbol"]).upper(): i for i, x in enumerate(cur)}
+    stock_idx = _load_stock_name_index()
+    for raw in new_items:
+        raw_sym = str(raw.get("symbol") or "").strip().upper()
+        if not raw_sym:
+            continue
+        if len(raw_sym) == 6 and raw_sym.isdigit():
+            sym = f"{raw_sym}.SH" if raw_sym.startswith(("6", "5")) else f"{raw_sym}.SZ"
+        elif "." not in raw_sym and raw_sym in stock_idx:
+            sym = stock_idx[raw_sym][0]
+        else:
+            sym = raw_sym
+        nm = str(raw.get("name") or "").strip()
+        if not nm:
+            hit = stock_idx.get(sym[:6])
+            nm = hit[1] if hit else sym
+        item = {
+            "symbol": sym,
+            "name": nm,
+            "catalyst": str(raw.get("catalyst") or "特殊利好").strip(),
+            "tier": str(raw.get("tier") or "2️⃣ 重点实战").strip(),
+            "z": float(raw.get("z") or 0.0),
+            "overhead": float(raw.get("overhead") or 0.0),
+            "avg5_yi": float(raw.get("avg5_yi") or 0.0),
+            "note": str(raw.get("note") or "").strip(),
+        }
+        if sym in idx_map:
+            cur[idx_map[sym]] = item
+        else:
+            idx_map[sym] = len(cur)
+            cur.append(item)
+    save_catalyst_pool(cur, path=path)
+    return cur
+
+
+def remove_from_catalyst_pool(symbols: list[str], path: Path = CATALYST_POOL_FILE) -> list[dict[str, Any]]:
+    rm = {str(s).strip().upper() for s in symbols}
+    cur = [x for x in load_catalyst_pool(path) if str(x.get("symbol", "")).upper() not in rm]
+    save_catalyst_pool(cur, path=path)
+    return cur
+
+
+def fetch_catalyst_pool_live(path: Path = CATALYST_POOL_FILE) -> pd.DataFrame:
+    """拉取 0 积分实时盘口，生成特殊利好重点监控实时看板 DataFrame."""
+    pool = load_catalyst_pool(path)
+    if not pool:
+        return pd.DataFrame()
+    syms = [str(x["symbol"]).upper() for x in pool]
+    snaps = fetch_tencent_realtime_snapshots(syms)
+
+    now_dt = datetime.now()
+    hhmm = int(now_dt.strftime("%H%M"))
+    is_live = bool(now_dt.weekday() < 5 and hhmm >= 925)
+    if 925 <= hhmm < 930:
+        day_frac = 0.05
+    elif hhmm < 925 or hhmm >= 1500:
+        day_frac = 1.0
+    elif hhmm <= 1130:
+        day_frac = min(1.0, max(5, (now_dt.hour - 9) * 60 + (now_dt.minute - 30)) / 240.0)
+    elif hhmm < 1300:
+        day_frac = 0.5
+    else:
+        day_frac = min(1.0, (120 + max(1, (now_dt.hour - 13) * 60 + now_dt.minute)) / 240.0)
+
+    rows = []
+    for it in pool:
+        sym = str(it["symbol"]).upper()
+        sp = snaps.get(sym, {})
+        now_p = float(sp.get("Now", 0) or 0)
+        pre_c = float(sp.get("LastClose", 0) or 0)
+        opn_p = float(sp.get("Open", 0) or 0)
+        avg_p = float(sp.get("Average", 0) or 0)
+        amt_yi = float(sp.get("Amount", 0) or 0) / 1e4
+        pct = round((now_p / pre_c - 1.0) * 100.0, 2) if (now_p > 0 and pre_c > 0) else None
+        open_pct = round((opn_p / pre_c - 1.0) * 100.0, 2) if (opn_p > 0 and pre_c > 0) else None
+        vs_vwap = round((now_p / avg_p - 1.0) * 100.0, 2) if (now_p > 0 and avg_p > 0) else None
+        avg5_yi = float(it.get("avg5_yi") or 0)
+        vr_est = round((amt_yi / day_frac) / avg5_yi, 2) if (is_live and amt_yi > 0 and avg5_yi > 0) else None
+
+        if not is_live:
+            sig = "🕒 待09:25开盘"
+        elif pct is None:
+            sig = "⏳ 无盘口"
+        elif pct >= 9.4:
+            sig = "🚀 强势封板"
+        elif pct >= 4.5:
+            sig = "🔥 放量冲板"
+        elif 0.8 <= pct <= 3.8 and (vs_vwap is None or vs_vwap >= -0.3):
+            sig = "✅ 黄金启动区"
+        elif -3.5 <= pct < 0.8 and (vs_vwap is None or vs_vwap >= -1.5):
+            sig = "🟢 分歧承接观察"
+        elif pct <= -5.0:
+            sig = "🚨 深水预警"
+        else:
+            sig = "🟡 震荡跟踪"
+
+        rows.append({
+            "利好主题": it.get("catalyst", "特殊利好"),
+            "梯队定位": it.get("tier", "2️⃣ 重点实战"),
+            "名称(代码)": f"{it['name']} ({sym[:6]})",
+            "实时状态": sig,
+            "现价": round(now_p, 2) if now_p > 0 else None,
+            "实时涨跌(%)": pct,
+            "开盘(%)": open_pct,
+            "站分时均价(%)": vs_vwap,
+            "成交额(亿)": round(amt_yi, 2) if amt_yi > 0 else 0.0,
+            "预估量比": vr_est,
+            "拉伸Z": round(float(it.get("z") or 0.0), 2),
+            "20日套牢(%)": round(float(it.get("overhead") or 0.0), 0),
+            "重点监控要点": it.get("note", ""),
+            "_symbol": sym,
+            "_name": it["name"],
+        })
+    return pd.DataFrame(rows)

@@ -12,11 +12,14 @@ import streamlit.components.v1 as components
 
 from ai.sentiment_anchor_engine import (
     NEWS_BRIEF_BASE_URL,
+    add_to_catalyst_pool,
     evaluate_anchors_and_sentiment_live,
     extract_news_bullish_themes,
+    fetch_catalyst_pool_live,
     fetch_daily_news_brief,
     load_premarket_plan,
     parse_premarket_strategy,
+    remove_from_catalyst_pool,
 )
 from ai.stock_analyzer import analyze_single_stock_with_ai
 from config import BASE_DIR
@@ -876,6 +879,39 @@ def _render_sentiment_anchor_tab() -> None:
     ev_res = st.session_state.get("sent_live_eval") or {}
     if ev_res:
         st.caption(f"{ev_res.get('session_note', '')} · 刷新时间 `{ev_res.get('captured_at', '-')}`")
+        # 大盘破位 & 全市场情绪先锋实时监控 3 卡片
+        ma = ev_res.get("market_anchor_eval") or {}
+        if ma:
+            m1, m2, m3 = st.columns([1.65, 1.25, 1.1])
+            sup_txt = " / ".join(f"{x:.0f}" for x in (ma.get("supports") or [])) or "—"
+            res_txt = " / ".join(f"{x:.0f}" for x in (ma.get("resistances") or [])) or "—"
+            idx_pct_s = f" ({ma['index_pct']:+.2f}%)" if ma.get("index_pct") is not None else ""
+            with m1.container(border=True):
+                st.caption(f"🧭 {ma.get('index_name', '上证指数')} 实时破位监测 · 支撑 `{sup_txt}` | 压力 `{res_txt}`")
+                st.markdown(f"**{ma.get('index_status', '-')}**{idx_pct_s}")
+                st.caption(ma.get("index_action", ""))
+            pio = ma.get("pioneer") or {}
+            with m2.container(border=True):
+                st.caption(f"🔥 全市场情绪先锋 · {pio.get('name', '未配置')} ({pio.get('symbol', '')[:6]})")
+                st.markdown(f"**{pio.get('status', '待配置')}**")
+                if pio.get("now"):
+                    st.caption(f"现价 `{pio['now']:.2f}` · 先锋封板带情绪，深水警惕核按")
+            temp_v = ma.get("premarket_temp")
+            with m3.container(border=True):
+                st.caption("🌡️ 盘前全市场情绪温度")
+                if temp_v is not None:
+                    t_tag = "❄️ 极度冰点(防踩踏·博强修复)" if temp_v <= 20 else ("🔥 情绪高潮(防分歧)" if temp_v >= 80 else "🟡 震荡中性")
+                    st.markdown(f"**{temp_v:.0f} 度 · {t_tag}**")
+                else:
+                    st.markdown("**未标注**")
+                st.caption(f"盘中跌破支撑 `{sup_txt}` 优先控仓防守")
+
+            lvl = ma.get("index_level")
+            if lvl == "severe_break":
+                st.error(f"🚨 **大盘严重破位警报**：{ma.get('index_status')} —— {ma.get('index_action')}")
+            elif lvl == "support_break":
+                st.warning(f"⚠️ **大盘破位预警**：{ma.get('index_status')} —— {ma.get('index_action')}")
+
         sec_df: pd.DataFrame = ev_res.get("sector_eval_df", pd.DataFrame())
         if not sec_df.empty:
             st.dataframe(sec_df, use_container_width=True, hide_index=True, height=min(340, 44 + 35 * len(sec_df)))
@@ -947,10 +983,34 @@ def _render_sentiment_anchor_tab() -> None:
                 key="sent_12_df",
             )
             sel_idx = (ev_sent_tbl.get("selection") or {}).get("rows") or []
-            p1, p2 = st.columns([2.5, 1.5])
-            p1.caption("💡 勾选左侧行可一键推送到「🤖 实时 AI 动态盯盘雷达」；点击单行立即在下方查看本地日K线与 AI 深度诊断。")
+            p1, p2, p3 = st.columns([2.0, 1.3, 1.3])
+            p1.caption("💡 勾选左侧行可一键推送到 AI 盯盘雷达或下方特殊利好重点监控池。")
             if p2.button(
-                f"🚀 推送选中 ({len(sel_idx)}只) 至 AI 盯盘雷达",
+                f"🌟 加入特殊利好池 ({len(sel_idx)}只)",
+                disabled=len(sel_idx) == 0,
+                use_container_width=True,
+                key="sent_push_catalyst_btn",
+            ):
+                cat_items = []
+                for idx_i in sel_idx:
+                    if 0 <= idx_i < len(k_labels):
+                        rr = k_map[k_labels[idx_i]]
+                        cat_items.append({
+                            "symbol": rr["symbol"],
+                            "name": rr["name"],
+                            "catalyst": f"{rr['主线板块']}利好",
+                            "tier": "2️⃣ 重点实战",
+                            "z": float(rr.get("拉伸Z", 0.0)),
+                            "overhead": 0.0,
+                            "avg5_yi": float(rr.get("5日均额(亿)", 0.0)),
+                            "note": str(rr.get("选股理由", ""))[:65],
+                        })
+                if cat_items:
+                    add_to_catalyst_pool(cat_items)
+                    st.toast(f"🌟 已加入 {len(cat_items)} 只标的至下方特殊利好重点监控池！")
+                    st.rerun()
+            if p3.button(
+                f"🚀 推送至AI盯盘 ({len(sel_idx)}只)",
                 type="primary",
                 disabled=len(sel_idx) == 0,
                 use_container_width=True,
@@ -1005,6 +1065,110 @@ def _render_sentiment_anchor_tab() -> None:
                         target_price=float(rr["第一止盈位"]),
                         days=120,
                     )
+
+    # === 第四区：独立「🌟 特殊利好重点监控池」（专表记录特殊利好催化标的，支持 5 秒自动盯盘刷新） ===
+    st.divider()
+    st.markdown("#### 🌟 4. 特殊利好重点监控池（专表追踪 · 如网安/量子科技催化）")
+    cp1, cp2, cp3 = st.columns([1.8, 1.2, 2.2])
+    cat_auto_refresh = cp1.toggle(
+        "🟢 开启 5 秒自动刷新盘口",
+        value=False,
+        key="cat_pool_auto_toggle",
+        help="早盘盯盘时打开，每 5 秒 0 积分自动刷新本表全部特殊利好标的的实时涨跌、封板与均价承接状态",
+    )
+    manual_cat_ref = cp2.button("🔄 立即刷新监控池", use_container_width=True, key="cat_pool_ref_btn")
+    cp3.caption("💡 独立专表持久化在本地，点击任意行查看日K，勾选后可一键推送至 AI 盯盘雷达或移出。")
+
+    def _render_catalyst_table_body() -> None:
+        cdf_live = fetch_catalyst_pool_live()
+        if cdf_live.empty:
+            st.info("特殊利好监控池为空，可在下方手工添加或从上方精选表勾选加入。")
+            return
+        show_cols = [c for c in cdf_live.columns if not c.startswith("_")]
+        ev_cat = st.dataframe(
+            cdf_live[show_cols],
+            use_container_width=True,
+            hide_index=True,
+            height=min(560, 46 + 36 * len(cdf_live)),
+            on_select="rerun",
+            selection_mode="multi-row",
+            column_config={"重点监控要点": st.column_config.TextColumn("重点监控要点", width="large")},
+            key="cat_pool_live_df",
+        )
+        cat_sel = (ev_cat.get("selection") or {}).get("rows") or []
+        cb1, cb2, cb3 = st.columns([2.2, 1.3, 1.1])
+        cb1.caption(f"当前共重点监控 **{len(cdf_live)}** 只特殊利好标的（刷新于 `{pd.Timestamp.now().strftime('%H:%M:%S')}`）")
+        if cb2.button(
+            f"🚀 推送选中 ({len(cat_sel)}只) 至 AI 盯盘",
+            type="primary",
+            disabled=len(cat_sel) == 0,
+            use_container_width=True,
+            key="cat_to_radar_btn",
+        ):
+            payload = []
+            for idx_i in cat_sel:
+                rr = cdf_live.iloc[idx_i]
+                px = float(rr["现价"] or 0)
+                payload.append({
+                    "symbol": str(rr["_symbol"]),
+                    "name": str(rr["_name"]),
+                    "source_strategy": f"特殊利好池·{rr['利好主题']}",
+                    "position_status": "空仓观察(待买)",
+                    "watch_mode": "波段趋势(吃主升)",
+                    "buy_price": px,
+                    "defense_price": round(px * 0.96, 2) if px > 0 else 0.0,
+                    "target_price": round(px * 1.07, 2) if px > 0 else 0.0,
+                    "risk_summary": str(rr["重点监控要点"])[:80],
+                })
+            if payload:
+                push_to_watch_radar(payload)
+                st.session_state.pop("latest_watch_df", None)
+                st.toast(f"✅ 已推送 {len(payload)} 只特殊利好标的至 AI 盯盘雷达！")
+        if cb3.button(
+            f"🗑️ 移出选中 ({len(cat_sel)}只)",
+            disabled=len(cat_sel) == 0,
+            use_container_width=True,
+            key="cat_del_sel_btn",
+        ):
+            rm_syms = [str(cdf_live.iloc[i]["_symbol"]) for i in cat_sel]
+            remove_from_catalyst_pool(rm_syms)
+            st.rerun()
+
+        if cat_sel:
+            rr = cdf_live.iloc[cat_sel[-1]]
+            px = float(rr["现价"] or 0)
+            with st.expander(f"📈 特殊利好池日K：{rr['_name']} ({rr['_symbol']})", expanded=True):
+                _render_local_daily_kline(
+                    symbol=str(rr["_symbol"]),
+                    name=str(rr["_name"]),
+                    buy_price=px,
+                    defense_price=round(px * 0.96, 2) if px > 0 else 0.0,
+                    target_price=round(px * 1.07, 2) if px > 0 else 0.0,
+                    days=120,
+                )
+
+    if cat_auto_refresh:
+        @st.fragment(run_every=5)
+        def _auto_cat_pool() -> None:
+            _render_catalyst_table_body()
+
+        _auto_cat_pool()
+    else:
+        _ = manual_cat_ref
+        _render_catalyst_table_body()
+
+    with st.expander("➕ 手工添加特殊利好监控标的", expanded=False):
+        ca1, ca2, ca3, ca4, ca5 = st.columns([1.0, 1.1, 1.1, 1.8, 0.9])
+        c_sym = ca1.text_input("代码/简称", placeholder="如 003040", key="cat_add_sym")
+        c_cat = ca2.text_input("利好主题", value="网安/量子利好", key="cat_add_topic")
+        c_tier = ca3.selectbox("梯队定位", ["1️⃣ 情绪先锋", "1️⃣ 连板风向", "2️⃣ 重点实战", "3️⃣ 压制待破", "⚠️ 观察风向"], index=2, key="cat_add_tier")
+        c_note = ca4.text_input("监控要点", placeholder="如 分歧低吸 / 放量突破", key="cat_add_note")
+        if ca5.button("加入专表", type="primary", use_container_width=True, key="cat_add_btn"):
+            if c_sym.strip():
+                add_to_catalyst_pool([{"symbol": c_sym.strip(), "catalyst": c_cat.strip(), "tier": c_tier, "note": c_note.strip()}])
+                st.toast(f"🌟 已加入特殊利好监控池：{c_sym.strip()}")
+                st.rerun()
+
     st.markdown("<div style='height: 60px;'></div>", unsafe_allow_html=True)
 
 

@@ -254,6 +254,18 @@
       "default_params": {"max_anchor_score": 30.0, "dump_penalty": -12.0, "total_limit": 12},
       "sweep_grid": {"max_anchor_score": [20.0, 30.0, 40.0], "total_limit": [8, 12, 15]},
       "notes": "09:25起实时核验盘前核心晋级/梯队/反包/中军红5/补跌否决条件，叠加新闻分后注入同一套V2.6策略精选12支"
+    },
+    {
+      "factor_id": "Market_Support_Pioneer_Anchor",
+      "name": "盘中大盘支撑破位与情绪先锋总锚定",
+      "category": "market_timing",
+      "status": "active",
+      "direction": "regime_guard",
+      "formula": "live_sse_now vs [support_1, support_2, resistance_1, resistance_2] + pioneer_live_pct + premarket_temp",
+      "code_refs": ["ai/sentiment_anchor_engine.py:evaluate_anchors_and_sentiment_live", "app/views/live_screener_watch.py:_render_sentiment_anchor_tab"],
+      "default_params": {"index_symbol": "000001.SH"},
+      "sweep_grid": {},
+      "notes": "自动提取盘前策略中的全市场情绪先锋、情绪温度与上证支撑/压力位，盘中实时判定是否破位并弹窗提示控仓"
     }
   ]
 }

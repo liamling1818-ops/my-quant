@@ -97,6 +97,7 @@ def _build_extra_bin_dirs() -> list[str]:
         localappdata = os.environ.get("LOCALAPPDATA", "")
         userprofile = os.environ.get("USERPROFILE", "")
         dirs.extend([
+            os.path.join(localappdata, "agy", "bin") if localappdata else "",
             os.path.join(appdata, "npm") if appdata else "",
             os.path.join(localappdata, "Programs", "Antigravity", "bin") if localappdata else "",
             os.path.join(localappdata, "Programs", "Antigravity", "resources", "bin") if localappdata else "",
@@ -104,6 +105,17 @@ def _build_extra_bin_dirs() -> list[str]:
             os.path.join(userprofile, ".cargo", "bin") if userprofile else "",
             os.path.join(userprofile, "scoop", "shims") if userprofile else "",
         ])
+        # 自动探测 Microsoft Store / WindowsApps 版 OpenAI Codex CLI（按版本号降序优先最新）
+        win_apps = Path(r"C:\Program Files\WindowsApps")
+        if win_apps.exists():
+            try:
+                codex_dirs = sorted(win_apps.glob("OpenAI.Codex_*"), reverse=True)
+                for cd in codex_dirs:
+                    res_dir = cd / "app" / "resources"
+                    if (res_dir / "codex.exe").exists():
+                        dirs.append(str(res_dir))
+            except Exception:
+                pass
     else:
         dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"])
     return [d for d in dirs if d]
@@ -298,10 +310,23 @@ def _run_cli_prompt(provider: str, system_prompt: str, user_prompt: str, timeout
         return str(obj.get("result") or proc.stdout).strip()
 
     if provider == "cli-codex":
-        cmd = [bin_path, "exec", "-", "--ephemeral"]
+        cmd = [
+            bin_path, "exec", "-",
+            "--ephemeral",
+            "--effort", "low",
+            "--reasoning-summary", "none",
+            "--no-subagents",
+            "--no-read-memories",
+            "--skip-git-repo-check",
+            "--sandbox", "read-only",
+            "--color", "never",
+        ]
         proc = _run_cli_subprocess(cmd, input_text=combined, timeout=timeout_sec, env=env)
         if proc.returncode != 0:
-            raise RuntimeError(f"Codex 调用失败: {(proc.stderr or proc.stdout)[:200]}")
+            err_txt = (proc.stderr or proc.stdout or "").strip()
+            if "401" in err_txt or "sign in again" in err_txt.lower() or "refresh token" in err_txt.lower():
+                raise RuntimeError("Codex 登录态已过期 (401)，请打开 Codex 应用重新登录或在终端运行 codex login 后重试")
+            raise RuntimeError(f"Codex 调用失败: {err_txt[:220]}")
         return (proc.stdout or "").strip()
 
     # codebuddy
