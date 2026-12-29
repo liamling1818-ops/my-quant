@@ -119,6 +119,16 @@ def render_layer1_global_header() -> tuple[dict, dict, dict, dict]:
             st.rerun()
 
     st.caption(caption_line)
+    fresh = clk.get("lake_freshness") or {}
+    if fresh.get("is_stale"):
+        sync_cmd = fresh.get("sync_cmd") or ""
+        alert_txt = fresh.get("message") or "🚨 本地日线湖已滞后，请先同步最新日线！"
+        if sync_cmd:
+            alert_txt += f"\n\n一键补齐命令：`{sync_cmd}`"
+        if fresh.get("severity") == "critical":
+            st.error(alert_txt)
+        else:
+            st.warning(alert_txt)
     lvl = ma.get("index_level")
     if lvl == "severe_break":
         st.error(f"🚨 **全局大盘严重破位警报**：{ma.get('index_status')} —— {ma.get('index_action')}")
@@ -238,12 +248,15 @@ def render_mode1_unified_panel(
                     k_labels.append(lbl)
                     k_map[lbl] = r
                     delta_s = f"{r['验真修正']:+.0f}" if r.get("验真修正", 0) != 0 else ""
+                    cap_v = float(r.get("总市值(亿)", 0) or 0)
+                    cap_s = f"{cap_v:.0f}亿" if cap_v > 0 else "—"
                     compact_rows.append({
                         "排名": f"#{idx_i}",
                         "类型": r["类型标签"],
                         "盘中验真": r["盘中验真"],
                         "优序分": f"{r['综合分']:.1f} ({r['日K底分']:.0f}{delta_s})",
                         "名称(代码)": f"{r['name']} ({r['symbol'][:6]})",
+                        "总市值": cap_s,
                         "主线板块": r["主线板块"],
                         "活跃底牌": r["活跃底牌"],
                         "现价 / 涨跌": f"{r['现价']:.2f} ({r['涨跌(%)']:+.2f}%)",
@@ -324,18 +337,75 @@ def render_mode1_unified_panel(
                 if should_scroll:
                     scroll_anchor_fn("m1-kline-anchor")
 
-        # === 独立子区：🐉 妖股弱转强 · 明日早盘竞价观察池 ===
+        # === 独立子区 1：🏛️ 大市值中军精选（≥300亿 · 不占弹性主榜排名，优中选优 Top 3） ===
+        lc_df: pd.DataFrame = m1_res.get("large_cap_df", pd.DataFrame())
         st.divider()
-        st.markdown("#### 🐉 妖股弱转强 · 独立早盘竞价观察池（仅博次日 09:25 竞价该弱不弱与 T+1 溢价）")
+        st.markdown("#### 🏛️ 大市值中军精选（≥300亿 · 不占主榜名额，从大市值中优中选优）")
+        if lc_df is None or lc_df.empty:
+            st.caption("当前日K底池中暂无满足条件的 ≥300亿 大市值中军标的。")
+        else:
+            lc_view = []
+            for idx_lc, r in enumerate(lc_df.to_dict(orient="records"), start=1):
+                buy_px = r["分时均价"] if r.get("分时均价", 0) > 0 else r["现价"]
+                lc_view.append({
+                    "中军": f"#{idx_lc}",
+                    "类型": r["类型标签"],
+                    "盘中验真": r["盘中验真"],
+                    "优序分": f"{r['综合分']:.1f}",
+                    "名称(代码)": f"{r['name']} ({r['symbol'][:6]})",
+                    "总市值": f"{float(r.get('总市值(亿)', 0) or 0):.0f}亿",
+                    "主线板块": r["主线板块"],
+                    "现价 / 涨跌": f"{r['现价']:.2f} ({r['涨跌(%)']:+.2f}%)",
+                    "买 / 防守 / 一止盈": f"{buy_px:.2f} / {r['建议防守位']:.2f} / {r['第一止盈位']:.2f}",
+                    "选股理由": r["选股理由"],
+                })
+            ev_lc = st.dataframe(
+                pd.DataFrame(lc_view),
+                use_container_width=True,
+                hide_index=True,
+                height=min(220, 48 + 38 * len(lc_view)),
+                on_select="rerun",
+                selection_mode="multi-row",
+                key="m1_large_cap_df",
+            )
+            sel_lc = (ev_lc.get("selection") or {}).get("rows") or []
+            if sel_lc and st.button(f"📲 推送已选大中军 ({len(sel_lc)}只) 到唯一 AI 盯盘台", key="m1_lc_push_btn"):
+                payload_lc = []
+                for i in sel_lc:
+                    rr = lc_df.iloc[i].to_dict()
+                    payload_lc.append({
+                        "symbol": rr["symbol"],
+                        "name": rr["name"],
+                        "source_strategy": f"🏛️大市值中军·{rr['类型标签']} | 优序分{rr['综合分']:.0f}",
+                        "buy_price": float(rr.get("分时均价") or rr.get("现价") or 0),
+                        "defense_price": float(rr.get("建议防守位") or 0),
+                        "target_price": float(rr.get("第一止盈位") or 0),
+                        "watch_mode": "尾盘确认模式(14:45)" if "缩量守线" in str(rr.get("盘中验真", "")) else "盘中实时盯盘",
+                        "risk_summary": str(rr.get("选股理由") or "")[:90],
+                    })
+                cnt_lc = push_to_watch_radar(payload_lc)
+                st.session_state.pop("latest_watch_df", None)
+                st.success(f"✅ 已推送 {cnt_lc} 只大市值中军至 Tab 2【🤖 唯一 AI 盯盘台】！")
+
+        # === 独立子区 2：🐉 妖股弱转强 · 早盘竞价 & 前5分钟果断买点引擎 ===
+        st.divider()
+        st.markdown("#### 🐉 妖股弱转强 · 09:25 竞价 & 开盘前 5 分钟果断买点池")
         st.caption(
-            "📌 **实证铁律**：前 3 日有涨停 + 昨日放量真阴线分歧守 MA20；**绝不在阴线当天或次日尾盘追买**，"
-            "只在次日 **09:25 竞价小低开（-3.5%~-0.5%）或高开弱转强（+2.5%~+6%）且站稳均价**时博弈 T+1 短差溢价，绝不拿成 5 日波段。"
+            "📌 **实证铁律（16,037 笔纯主板 10cm 盲测）**：前 3 日涨停 + 昨日放量阴线分歧守 MA20；"
+            "**只在次日 `09:25~09:35` 果断决断**：①小低开 `-3.5%~-0.5%` 站稳均价 ②高开 `+2.5%~+6.0%` 不破开盘 ③平/微高开前 5 分钟放量涨超开盘 `+1.2%` 且站稳均价 —— **达标直接触发 `🚨 立即买入`，走弱直接放弃，绝不拖到尾盘追！**"
         )
+        d_alerts = m1_res.get("dragon_buy_alerts") or []
+        if d_alerts:
+            alert_lines = [
+                f"**{a['name']} ({a['symbol'][:6]})** · {a['竞价核验状态']} · 现价 `{a['现价']:.2f}` / 防守 `{a['建议防守位']:.2f}` / 一止盈 `{a['第一止盈位']:.2f}`"
+                for a in d_alerts
+            ]
+            st.error("🚨 **妖股弱转强触发早盘果断买入信号（09:25~09:35 窗口，博 T+1 溢价）**：\n\n" + "\n\n".join(alert_lines))
         ddf: pd.DataFrame = m1_res.get("dragon_df", pd.DataFrame())
         if ddf is None or ddf.empty:
             st.info("昨日暂无满足条件的放量分歧妖股观察标的。")
         else:
-            d_cols = ["竞价核验状态", "symbol", "name", "主线板块", "近3日板/60日板", "昨日分歧阴线", "现价", "涨跌(%)", "建议防守位", "第一止盈位", "纪律提醒"]
+            d_cols = ["执行指令", "竞价核验状态", "symbol", "name", "主线板块", "近3日板/60日板", "昨日分歧阴线", "开盘(%)", "现价", "涨跌(%)", "建议防守位", "第一止盈位"]
             d_cols = [c for c in d_cols if c in ddf.columns]
             ev_dr = st.dataframe(
                 ddf[d_cols],

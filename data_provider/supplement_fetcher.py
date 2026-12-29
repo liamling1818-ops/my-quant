@@ -349,6 +349,17 @@ def fetch_tencent_realtime_snapshots(symbols: list[str]) -> dict[str, dict[str, 
                         avg = 0.0
                 if avg <= 0 and vol_hand > 0 and amt_wan > 0:
                     avg = (amt_wan * 100.0) / vol_hand
+                circ_cap_yi = 0.0
+                total_cap_yi = 0.0
+                if len(parts) > 45:
+                    try:
+                        circ_cap_yi = float(parts[44] or 0)
+                    except ValueError:
+                        circ_cap_yi = 0.0
+                    try:
+                        total_cap_yi = float(parts[45] or 0)
+                    except ValueError:
+                        total_cap_yi = 0.0
                 batch_out[norm] = {
                     "Now": str(now),
                     "LastClose": str(pre),
@@ -359,6 +370,8 @@ def fetch_tencent_realtime_snapshots(symbols: list[str]) -> dict[str, dict[str, 
                     "Amount": f"{amt_wan:.2f}",
                     "Outside": str(out_v),
                     "Inside": str(in_v),
+                    "CircCapYi": f"{circ_cap_yi:.1f}",
+                    "TotalCapYi": f"{total_cap_yi:.1f}",
                     "Source": "tencent_free",
                 }
         except Exception:

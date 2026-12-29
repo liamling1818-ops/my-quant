@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import time
@@ -31,6 +31,7 @@ import pandas as pd
 from config import BASE_DIR
 from data_provider.supplement_fetcher import (
     fetch_shortline_pools,
+    fetch_tencent_intraday_profiles,
     fetch_tencent_realtime_snapshots,
 )
 from data_provider.tdx_aidata_fetcher import TdxAiDataFetcher
@@ -807,11 +808,102 @@ def compute_dynamic_sector_clock(
             "sc_above_ma20": sc_above_ma20,
         },
         "clock_df": clock_df,
+        "lake_freshness": check_lake_freshness(latest_dt),
     }
     if as_of_date is None:
         _CLOCK_CACHE["ts"] = now_ts
         _CLOCK_CACHE["data"] = result
     return result
+
+
+def check_lake_freshness(lake_date: str | None = None) -> dict[str, Any]:
+    """校验本地 CNEquity 日线湖新鲜度：自动对比最近一个已收盘工作日，滞后立即告警."""
+    now_dt = datetime.now()
+    hhmm = int(now_dt.strftime("%H%M"))
+    wd = now_dt.weekday()
+
+    if wd == 5:  # 周六
+        exp_dt = now_dt - timedelta(days=1)
+    elif wd == 6:  # 周日
+        exp_dt = now_dt - timedelta(days=2)
+    elif hhmm >= 1530:
+        exp_dt = now_dt
+    else:
+        exp_dt = now_dt - timedelta(days=3 if wd == 0 else 1)
+    expected_str = exp_dt.strftime("%Y-%m-%d")
+
+    if not lake_date:
+        try:
+            globs = _lake_globs()
+            con = duckdb.connect()
+            mx = con.execute(
+                f"SELECT CAST(MAX(trade_date) AS VARCHAR) FROM read_parquet('{globs['bars']}', hive_partitioning=true)"
+            ).fetchone()[0]
+            lake_date = str(mx or "")[:10]
+        except Exception:
+            lake_date = ""
+
+    if not lake_date:
+        return {
+            "ok": False,
+            "is_stale": True,
+            "severity": "critical",
+            "lake_date": "未知",
+            "expected_date": expected_str,
+            "lag_bdays": 99,
+            "message": f"🚨 本地日线湖未就绪（期望最新 {expected_str}），请先同步日线！",
+            "sync_cmd": f".venv/bin/cnequity sync --config data/cnequity-all/cnequity.toml --datasets daily_bars,index_bars --end {expected_str}",
+        }
+
+    try:
+        d_lake = datetime.strptime(lake_date[:10], "%Y-%m-%d").date()
+        d_exp = exp_dt.date()
+        if d_lake >= d_exp:
+            lag_bdays = 0
+        else:
+            lag_bdays = 0
+            cur = d_lake + timedelta(days=1)
+            while cur <= d_exp:
+                if cur.weekday() < 5:
+                    lag_bdays += 1
+                cur += timedelta(days=1)
+    except Exception:
+        lag_bdays = 0
+
+    is_stale = lag_bdays >= 1
+    if not is_stale:
+        return {
+            "ok": True,
+            "is_stale": False,
+            "severity": "ok",
+            "lake_date": lake_date[:10],
+            "expected_date": expected_str,
+            "lag_bdays": 0,
+            "message": f"✅ 本地日线湖已是最新（{lake_date[:10]}）",
+            "sync_cmd": "",
+        }
+
+    next_start = (datetime.strptime(lake_date[:10], "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+    sync_cmd = (
+        f".venv/bin/cnequity sync --config data/cnequity-all/cnequity.toml "
+        f"--datasets daily_bars,index_bars --start {next_start} --end {expected_str}"
+    )
+    in_market = bool(wd < 5 and 915 <= hhmm <= 1505)
+    severity = "critical" if (lag_bdays >= 2 or in_market) else "warn"
+    msg = (
+        f"🚨 本地日线湖滞后 {lag_bdays} 个交易日（当前仅至 `{lake_date[:10]}`，应至少覆盖 `{expected_str}`）！"
+        f"继续使用会导致第一层大盘闸门、MA均线与选股失真，请先同步日线。"
+    )
+    return {
+        "ok": True,
+        "is_stale": True,
+        "severity": severity,
+        "lake_date": lake_date[:10],
+        "expected_date": expected_str,
+        "lag_bdays": lag_bdays,
+        "message": msg,
+        "sync_cmd": sync_cmd,
+    }
 
 
 def overlay_live_market_clock(clock: dict[str, Any]) -> dict[str, Any]:
@@ -2203,8 +2295,10 @@ def run_unified_mode1_screener(
     max_dragon: int = 6,
     max_stretch_z: float = 1.5,
     exclude_symbols: set[str] | None = None,
+    large_cap_yi: float = 300.0,
+    max_large_cap: int = 3,
 ) -> dict[str, Any]:
-    """模式一：日 K 优质股精选池（6合1统一底池 · V2实证100分排序 + 盘中实时验真修正 + 独立🐉妖股弱转强早盘观察池）."""
+    """模式一：日 K 优质股精选池（中小弹性主榜 Top 8 + 独立🏛️大市值中军精选 Top 3 + 🐉妖股弱转强09:25~09:35果断买点引擎）."""
     clock = compute_dynamic_sector_clock()
     if not clock.get("ok"):
         return clock
@@ -2516,7 +2610,7 @@ def run_unified_mode1_screener(
         default="",
     )
     main_cand["tag_rk"] = main_cand.groupby("类型标签")["static_score"].rank(ascending=False, method="first")
-    main_sel = main_cand[main_cand["tag_rk"] <= max(max_per_tag + 1, 4)].sort_values("static_score", ascending=False).head(top_n + 6).copy()
+    main_sel = main_cand[main_cand["tag_rk"] <= max(max_per_tag + 3, 7)].sort_values("static_score", ascending=False).head(top_n + 16).copy()
 
     dragon_sel = fdf[m_dragon].sort_values(["prev3_zt", "amt20", "static_score"], ascending=[False, False, False]).head(max_dragon + 3).copy()
 
@@ -2534,6 +2628,14 @@ def run_unified_mode1_screener(
     is_live_session = bool(now_dt.weekday() < 5 and 925 <= hhmm <= 1505 and today_str > latest_lake_dt)
     u_frac = _estimate_intraday_u_frac(now_dt) if is_live_session else 1.0
 
+    # 妖股池早盘前 15 分钟拉取 1 分钟分时画像，用于防飞刀 + 前 5 分钟果断触发买入信号
+    dragon_profiles: dict[str, dict[str, Any]] = {}
+    if is_live_session and 930 <= hhmm <= 1015 and not dragon_sel.empty:
+        try:
+            dragon_profiles = fetch_tencent_intraday_profiles(dragon_sel["symbol"].tolist())
+        except Exception:
+            dragon_profiles = {}
+
     main_rows: list[dict[str, Any]] = []
     for r in main_sel.to_dict(orient="records"):
         sym = r["symbol"]
@@ -2543,6 +2645,8 @@ def run_unified_mode1_screener(
         hi_p = float(s.get("Max", 0) or now_p)
         avg_p = float(s.get("Average", 0) or now_p)
         amt_yi_now = float(s.get("Amount", 0) or 0) / 1e4
+        total_cap_yi = round(float(s.get("TotalCapYi", 0) or 0), 1)
+        circ_cap_yi = round(float(s.get("CircCapYi", 0) or 0), 1)
 
         pct = round((now_p / pre_c - 1.0) * 100.0, 2) if pre_c > 0 else float(r["ret1"])
         vs_vwap = round((now_p / avg_p - 1.0) * 100.0, 2) if avg_p > 0 else 0.0
@@ -2608,23 +2712,38 @@ def run_unified_mode1_screener(
             "第一止盈位": tp1_px,
             "5日均额(亿)": r["amt5"],
             "20日均额(亿)": r["amt20"],
+            "总市值(亿)": total_cap_yi,
+            "流通市值(亿)": circ_cap_yi,
             "选股理由": reason,
             "买入场景": f"模式一·{r['类型标签']}",
             "建议仓位": "单票25%(受第一层仓位总闸约束)",
         })
 
-    out_df = pd.DataFrame(main_rows)
-    if not out_df.empty:
+    all_main_df = pd.DataFrame(main_rows)
+    out_df = pd.DataFrame()
+    large_cap_df = pd.DataFrame()
+    if not all_main_df.empty:
         try:
             from quant.risk_shield import attach_risk_shield
-            out_df = attach_risk_shield(out_df, symbol_col="symbol", hide_danger=True, check_earnings_online=True)
+            all_main_df = attach_risk_shield(all_main_df, symbol_col="symbol", hide_danger=True, check_earnings_online=True)
         except Exception:
             pass
-        out_df = out_df.sort_values(["综合分", "日K底分"], ascending=[False, False]).reset_index(drop=True)
+        all_main_df = all_main_df.sort_values(["综合分", "日K底分"], ascending=[False, False]).reset_index(drop=True)
+
+        # 大市值分流：≥ large_cap_yi 的慢牛/蓝筹不占弹性主榜排名，单独挑出最优秀的 Top max_large_cap 供稳健中军参考
+        if large_cap_yi > 0 and "总市值(亿)" in all_main_df.columns:
+            is_large_mask = all_main_df["总市值(亿)"].fillna(0.0) >= float(large_cap_yi)
+            lc_pool = all_main_df[is_large_mask].copy()
+            sm_pool = all_main_df[~is_large_mask].copy()
+        else:
+            lc_pool = pd.DataFrame()
+            sm_pool = all_main_df.copy()
+
+        # 主榜（中小/中盘高弹性池）按标签与板块配额精选 Top N
         keep_idx = []
         cnt_by_tag: dict[str, int] = {}
         cnt_by_theme: dict[str, int] = {}
-        for idx_r, row_r in out_df.iterrows():
+        for idx_r, row_r in sm_pool.iterrows():
             tg = str(row_r["类型标签"])
             th_r = str(row_r["主线板块"])
             if cnt_by_tag.get(tg, 0) >= max_per_tag or cnt_by_theme.get(th_r, 0) >= max_per_theme:
@@ -2634,13 +2753,33 @@ def run_unified_mode1_screener(
             cnt_by_theme[th_r] = cnt_by_theme.get(th_r, 0) + 1
             if len(keep_idx) >= top_n:
                 break
-        out_df = out_df.loc[keep_idx].sort_values(["综合分", "日K底分"], ascending=[False, False]).reset_index(drop=True)
+        out_df = sm_pool.loc[keep_idx].sort_values(["综合分", "日K底分"], ascending=[False, False]).reset_index(drop=True) if keep_idx else pd.DataFrame()
+
+        # 独立大市值中军精选池（不占主榜名额，每板块最多 2 只，挑最优秀的 Top max_large_cap）
+        if not lc_pool.empty and max_large_cap > 0:
+            lc_keep = []
+            lc_theme_cnt: dict[str, int] = {}
+            for idx_r, row_r in lc_pool.iterrows():
+                th_r = str(row_r["主线板块"])
+                if lc_theme_cnt.get(th_r, 0) >= 2:
+                    continue
+                lc_keep.append(idx_r)
+                lc_theme_cnt[th_r] = lc_theme_cnt.get(th_r, 0) + 1
+                if len(lc_keep) >= max_large_cap:
+                    break
+            large_cap_df = lc_pool.loc[lc_keep].sort_values(["综合分", "日K底分"], ascending=[False, False]).reset_index(drop=True) if lc_keep else pd.DataFrame()
     tag_counts = out_df["类型标签"].value_counts().to_dict() if not out_df.empty else {}
 
     dragon_rows: list[dict[str, Any]] = []
+    dragon_buy_alerts: list[dict[str, Any]] = []
+    is_auction_win = bool(is_live_session and 925 <= hhmm < 930)
+    is_first5m_win = bool(is_live_session and 930 <= hhmm <= 936)
+    is_early_buy_win = bool(is_live_session and 925 <= hhmm <= 940)
+
     for r in dragon_sel.to_dict(orient="records"):
         sym = r["symbol"]
         s = snaps.get(sym, {})
+        prof = dragon_profiles.get(sym, {})
         now_p = float(s.get("Now", 0) or r["last_close"])
         pre_c = float(s.get("LastClose", 0) or r["last_close"])
         opn_p = float(s.get("Open", 0) or now_p)
@@ -2648,41 +2787,78 @@ def run_unified_mode1_screener(
         open_pct = round((opn_p / pre_c - 1.0) * 100.0, 2) if (is_live_session and pre_c > 0 and opn_p > 0) else 0.0
         pct = round((now_p / pre_c - 1.0) * 100.0, 2) if pre_c > 0 else float(r["ret1"])
         vs_vwap = round((now_p / avg_p - 1.0) * 100.0, 2) if avg_p > 0 else 0.0
+        vs_open = round((now_p / opn_p - 1.0) * 100.0, 2) if opn_p > 0 else 0.0
+        is_knife = bool(prof.get("is_falling_knife", False))
 
+        buy_action = "📋 盘后预案"
         if not is_live_session:
-            d_state = "⏳ 明日09:25盯竞价(小低开-3.5%~-0.5%或高开+2.5%~+6%)"
+            d_state = "⏳ 明日09:25盯竞价 & 09:30~09:35前5分(满足即直出买入信号)"
             d_pri = 1
-        elif -3.5 <= open_pct <= -0.5 and vs_vwap >= -0.3:
-            d_state = f"🚀 小低开该弱不弱({open_pct:+.1f}%)·实证T+1正溢价"
-            d_pri = 3
-        elif 2.5 <= open_pct <= 6.0 and vs_vwap >= 0.0:
-            d_state = f"🔥 高开弱转强({open_pct:+.1f}%)·高波动快进快出"
-            d_pri = 2
         elif open_pct < -3.5:
+            buy_action = "⛔ 放弃(核按)"
             d_state = f"🔻 核按深低开({open_pct:+.1f}%)·严防接飞刀"
             d_pri = 0
+        elif open_pct > 6.0:
+            buy_action = "⛔ 放弃(过高)"
+            d_state = f"⛔ 极高开({open_pct:+.1f}%)·盈亏比差禁追高"
+            d_pri = 0
+        elif is_early_buy_win:
+            # 09:25~09:40 黄金决断窗：判定达标毫不犹豫直接给买入信号
+            hold_ok = True if is_auction_win else (now_p >= opn_p * 0.998 and vs_vwap >= -0.2 and not is_knife)
+            if -3.5 <= open_pct <= -0.5 and hold_ok:
+                buy_action = "🚨 立即买入"
+                d_state = f"🚨 立即买入·小低开该弱不弱(开{open_pct:+.1f}%/现{pct:+.1f}%/均{vs_vwap:+.1f}%)"
+                d_pri = 5
+            elif 2.5 <= open_pct <= 6.0 and hold_ok and pct <= 7.5:
+                buy_action = "🚨 立即买入"
+                d_state = f"🚨 立即买入·高开真弱转强(开{open_pct:+.1f}%/现{pct:+.1f}%/均{vs_vwap:+.1f}%)"
+                d_pri = 5
+            elif (not is_auction_win) and (-0.5 < open_pct < 2.5) and vs_open >= 1.2 and vs_vwap >= 0.3 and pct <= 6.5 and not is_knife:
+                buy_action = "🚨 立即买入"
+                d_state = f"🚨 立即买入·前5分放量转强(开{open_pct:+.1f}%→现{pct:+.1f}%/均{vs_vwap:+.1f}%)"
+                d_pri = 5
+            elif is_auction_win and (-0.5 < open_pct < 2.5):
+                buy_action = "⏳ 盯09:30~09:35"
+                d_state = f"⏳ 平/微高开({open_pct:+.1f}%)·盯前5分放量突破+1.2%即买"
+                d_pri = 3
+            else:
+                buy_action = "❌ 放弃(转弱)"
+                d_state = f"❌ 开盘走弱(开{open_pct:+.1f}%→现{pct:+.1f}%/均{vs_vwap:+.1f}%)·不犹豫直接弃"
+                d_pri = 0
         else:
-            d_state = f"⚪ 平开观望({open_pct:+.1f}%)·不急追等承接"
-            d_pri = 1
+            # 已过 09:40 早盘决断窗：仅复盘强弱，严禁午盘/尾盘追高
+            if pct >= 3.0 and vs_vwap >= 0.0:
+                buy_action = "⛔ 已过买窗"
+                d_state = f"✅ 早盘已转强(开{open_pct:+.1f}%→现{pct:+.1f}%)·已过09:35买窗禁追高"
+                d_pri = 2
+            else:
+                buy_action = "❌ 放弃"
+                d_state = f"⚪ 已过09:35窗(开{open_pct:+.1f}%→现{pct:+.1f}%)·尾盘绝不追"
+                d_pri = 0
 
         def_px = round(max(now_p * 0.95, r["ma20"] * 0.985), 2)
         tp1_px = round(now_p * 1.06, 2)
-        dragon_rows.append({
+        d_row = {
             "_pri": d_pri,
+            "执行指令": buy_action,
             "竞价核验状态": d_state,
             "symbol": sym,
             "name": r["name"],
             "主线板块": r["theme"],
             "近3日板/60日板": f"{int(r['prev3_zt'])}板 / {int(r['zt60'])}板",
             "昨日分歧阴线": f"{r['ret1']:+.1f}% (量比{r['vr5']:.2f}x)",
+            "开盘(%)": open_pct,
             "现价": round(now_p, 2),
             "涨跌(%)": pct,
             "分时均价": round(avg_p, 2),
             "建议防守位": def_px,
             "第一止盈位": tp1_px,
-            "纪律提醒": "仅博次日早盘竞价与T+1溢价，绝不在尾盘追、绝不拿成5日波段",
+            "纪律提醒": "仅看09:25竞价与09:30~09:35前5分果断买，博T+1溢价，绝不尾盘追",
             "选股理由": f"🐉妖股弱转强观察：前3日{int(r['prev3_zt'])}板+昨日放量分歧({r['ret1']:+.1f}%/量比{r['vr5']:.2f}x)守MA20({r['ma20']})",
-        })
+        }
+        dragon_rows.append(d_row)
+        if buy_action == "🚨 立即买入":
+            dragon_buy_alerts.append({k: v for k, v in d_row.items() if not k.startswith("_")})
     dragon_df = pd.DataFrame(dragon_rows)
     if not dragon_df.empty:
         try:
@@ -2696,10 +2872,13 @@ def run_unified_mode1_screener(
         "ok": True,
         "clock": clock,
         "as_of_date": latest_lake_dt,
+        "lake_freshness": clock.get("lake_freshness") or check_lake_freshness(latest_lake_dt),
         "is_live_session": is_live_session,
         "captured_at": now_dt.strftime("%H:%M:%S"),
         "df": out_df,
+        "large_cap_df": large_cap_df,
         "dragon_df": dragon_df,
+        "dragon_buy_alerts": dragon_buy_alerts,
         "tag_counts": tag_counts,
         "left_4d_themes": sorted(left_4d_themes),
     }
