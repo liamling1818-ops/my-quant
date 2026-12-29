@@ -120,6 +120,8 @@ FALLBACK_L2_MAP: dict[str, str] = {
 _CLOCK_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
 _CLOCK_CACHE_TTL_SEC = 600.0
 _THEME_MAP_CACHE: dict[str, Any] = {"ts": 0.0, "df": None}
+_LHB_ANCHOR_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+_LHB_ANCHOR_TTL_SEC = 900.0
 
 
 def _match_theme_keywords(text: str) -> str | None:
@@ -904,6 +906,179 @@ def check_lake_freshness(lake_date: str | None = None) -> dict[str, Any]:
         "message": msg,
         "sync_cmd": sync_cmd,
     }
+
+
+def fetch_lhb_heat_anchor(force_refresh: bool = False) -> dict[str, Any]:
+    """全市场龙虎榜买卖比 & 游资认准板块锚定（严格只作超短妖股热度锚定，不参与任何选股排序打分）."""
+    now_ts = time.time()
+    if (
+        not force_refresh
+        and _LHB_ANCHOR_CACHE["data"] is not None
+        and (now_ts - _LHB_ANCHOR_CACHE["ts"] < _LHB_ANCHOR_TTL_SEC)
+    ):
+        return _LHB_ANCHOR_CACHE["data"]
+
+    rows_clean: list[dict[str, Any]] = []
+    trade_date = ""
+    src_label = ""
+
+    # 1. 优先 0 积分拉取东财最新交易日龙虎榜
+    try:
+        import httpx
+
+        url = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+        params = {
+            "sortColumns": "TRADE_DATE,BILLBOARD_NET_AMT",
+            "sortTypes": "-1,-1",
+            "pageSize": "150",
+            "pageNumber": "1",
+            "reportName": "RPT_DAILYBILLBOARD_DETAILSNEW",
+            "columns": "SECURITY_CODE,SECUCODE,SECURITY_NAME_ABBR,TRADE_DATE,BILLBOARD_BUY_AMT,BILLBOARD_SELL_AMT,BILLBOARD_NET_AMT",
+        }
+        with httpx.Client(trust_env=False, timeout=6.0) as cli:
+            resp = cli.get(url, params=params, headers={"User-Agent": "Mozilla/5.0"})
+            data_list = (resp.json().get("result") or {}).get("data") or []
+        if data_list:
+            trade_date = str(data_list[0].get("TRADE_DATE") or "")[:10]
+            seen_sym: set[str] = set()
+            for it in data_list:
+                dt_i = str(it.get("TRADE_DATE") or "")[:10]
+                if dt_i != trade_date:
+                    continue
+                sym = str(it.get("SECUCODE") or "").strip().upper()
+                if not sym or sym.endswith(".BJ") or sym in seen_sym:
+                    continue
+                seen_sym.add(sym)
+                buy_v = float(it.get("BILLBOARD_BUY_AMT") or 0.0) / 1e8
+                sell_v = float(it.get("BILLBOARD_SELL_AMT") or 0.0) / 1e8
+                net_v = float(it.get("BILLBOARD_NET_AMT") or 0.0) / 1e8
+                rows_clean.append({
+                    "symbol": sym,
+                    "name": str(it.get("SECURITY_NAME_ABBR") or sym),
+                    "buy_yi": buy_v,
+                    "sell_yi": sell_v,
+                    "net_yi": net_v,
+                })
+            src_label = "eastmoney_live"
+    except Exception:
+        rows_clean = []
+
+    # 2. 兜底回退本地 CNEquity dragon_tiger 最新一日
+    if not rows_clean:
+        try:
+            lhb_glob = (BASE_DIR / "data" / "cnequity-all" / "staging" / "dragon_tiger/**/*.parquet").as_posix()
+            con = duckdb.connect()
+            df_l = con.execute(f"""
+                WITH latest AS (
+                    SELECT MAX(trade_date) AS mx FROM read_parquet('{lhb_glob}', hive_partitioning=true)
+                )
+                SELECT CAST(d.trade_date AS VARCHAR) AS dt, d.symbol,
+                       SUM(d.buy_amount)/1e8 AS buy_yi,
+                       SUM(d.sell_amount)/1e8 AS sell_yi,
+                       SUM(d.net_amount)/1e8 AS net_yi
+                FROM read_parquet('{lhb_glob}', hive_partitioning=true) d, latest
+                WHERE d.trade_date = latest.mx AND NOT ends_with(d.symbol, '.BJ')
+                GROUP BY d.trade_date, d.symbol
+            """).df()
+            if not df_l.empty:
+                trade_date = str(df_l["dt"].iloc[0])[:10]
+                for r in df_l.to_dict(orient="records"):
+                    rows_clean.append({
+                        "symbol": str(r["symbol"]),
+                        "name": str(r["symbol"]),
+                        "buy_yi": float(r["buy_yi"] or 0.0),
+                        "sell_yi": float(r["sell_yi"] or 0.0),
+                        "net_yi": float(r["net_yi"] or 0.0),
+                    })
+                src_label = "local_lake"
+        except Exception:
+            pass
+
+    if not rows_clean:
+        return {"ok": False, "error": "暂未获取到龙虎榜数据"}
+
+    ldf = pd.DataFrame(rows_clean)
+    lhb_cnt = len(ldf)
+    tot_buy = round(float(ldf["buy_yi"].sum()), 1)
+    tot_sell = round(float(ldf["sell_yi"].sum()), 1)
+    tot_net = round(float(ldf["net_yi"].sum()), 1)
+    bs_ratio = round(tot_buy / tot_sell, 2) if tot_sell > 0 else 1.0
+    net_buy_cnt = int((ldf["net_yi"] > 0).sum())
+    net_buy_pct = round(net_buy_cnt * 100.0 / max(1, lhb_cnt), 1)
+
+    # 映射 16 大主线，聚合游资净买入最集中的 Top 3 板块（不参与个股排序，仅展示风向）
+    top_sectors: list[dict[str, Any]] = []
+    try:
+        tm = build_standard_theme_map()
+        if not tm.empty:
+            m_df = ldf.merge(tm[["symbol", "name", "theme"]], on="symbol", how="left", suffixes=("", "_tm"))
+            m_df["disp_name"] = m_df["name"].where(m_df["name"] != m_df["symbol"], m_df["name_tm"].fillna(m_df["symbol"]))
+            m_df = m_df[m_df["theme"].notna()].copy()
+            if not m_df.empty:
+                sec_grp = (
+                    m_df.groupby("theme")
+                    .agg(
+                        net_yi=("net_yi", "sum"),
+                        buy_cnt=("net_yi", lambda s: int((s > 0).sum())),
+                        tot_cnt=("net_yi", "count"),
+                    )
+                    .sort_values("net_yi", ascending=False)
+                )
+                for th_name, srow in sec_grp.head(3).iterrows():
+                    if float(srow["net_yi"]) <= 0:
+                        continue
+                    reps = (
+                        m_df[(m_df["theme"] == th_name) & (m_df["net_yi"] > 0)]
+                        .sort_values("net_yi", ascending=False)["disp_name"]
+                        .head(2)
+                        .tolist()
+                    )
+                    top_sectors.append({
+                        "theme": str(th_name),
+                        "net_yi": round(float(srow["net_yi"]), 2),
+                        "buy_cnt": int(srow["buy_cnt"]),
+                        "tot_cnt": int(srow["tot_cnt"]),
+                        "reps": reps,
+                    })
+    except Exception:
+        top_sectors = []
+
+    if bs_ratio <= 1.03 or (bs_ratio < 1.10 and net_buy_pct <= 48.0):
+        heat_level = "cold"
+        heat_label = f"🔴 游资退潮/都在卖（买卖比 {bs_ratio:.2f} · 净买占比 {net_buy_pct:.0f}%）"
+        action_hint = "全市场龙虎榜整体净卖出/偏冷，提醒：明日早盘不要轻易去搞妖股弱转强，严防接力退潮！"
+    elif bs_ratio >= 1.15 and net_buy_pct >= 55.0:
+        heat_level = "hot"
+        heat_label = f"🟢 游资积极干活/都在买（买卖比 {bs_ratio:.2f} · 净买占比 {net_buy_pct:.0f}%）"
+        action_hint = "游资真金白银全面净扫货，超短线热度高！重点看下方游资认准的主线方向，明日早盘妖股按 09:25~09:35 信号果断做。"
+    elif bs_ratio >= 1.12 and net_buy_pct < 50.0:
+        heat_level = "neutral"
+        heat_label = f"🟡 游资抱团分化（买卖比 {bs_ratio:.2f} / 净买 {tot_net:+.1f}亿，但仅 {net_buy_pct:.0f}% 票净买）"
+        action_hint = "大资金集中抱团前排核心、过半后排杂毛在净卖！明日妖股只盯下方游资认准的 3 条主线核心，绝不碰后排杂毛。"
+    else:
+        heat_level = "neutral"
+        heat_label = f"🟡 游资分歧/温和中性（买卖比 {bs_ratio:.2f} · 净买占比 {net_buy_pct:.0f}%）"
+        action_hint = "龙虎榜买卖均衡，超短线属结构性轮动，明日妖股仅做最硬的早盘转强信号，不盲目普追。"
+
+    res = {
+        "ok": True,
+        "source": src_label,
+        "trade_date": trade_date,
+        "lhb_cnt": lhb_cnt,
+        "tot_buy_yi": tot_buy,
+        "tot_sell_yi": tot_sell,
+        "tot_net_yi": tot_net,
+        "bs_ratio": bs_ratio,
+        "net_buy_cnt": net_buy_cnt,
+        "net_buy_pct": net_buy_pct,
+        "heat_level": heat_level,
+        "heat_label": heat_label,
+        "action_hint": action_hint,
+        "top_sectors": top_sectors,
+    }
+    _LHB_ANCHOR_CACHE["ts"] = now_ts
+    _LHB_ANCHOR_CACHE["data"] = res
+    return res
 
 
 def overlay_live_market_clock(clock: dict[str, Any]) -> dict[str, Any]:
@@ -2396,9 +2571,13 @@ def run_unified_mode1_screener(
         pre_arr = np.roll(c, 1)
         pre_arr[0] = c[0]
         tr = np.maximum(h - l, np.maximum(np.abs(h - pre_arr), np.abs(l - pre_arr)))
+        tr_pct = tr / np.maximum(pre_arr, 1e-6)
+        atr5_pct = float(np.mean(tr_pct[-5:]))
+        atr20_pct = float(np.mean(tr_pct[-20:]))
         atr14 = float(np.mean(tr[-14:]))
         std20 = float(np.std(c[-20:], ddof=1))
         ret5 = (c_now / float(c[-6]) - 1.0) * 100.0 if n >= 6 else 0.0
+        ret20 = (c_now / float(c[-21]) - 1.0) * 100.0 if n >= 21 else 0.0
         atr_pct14 = atr14 / max(c_now, 1e-6) * 100.0
         z_atr = (c_now - ma20) / max(atr14 * 1.5, 1e-6)
         z_bb = (c_now - ma20) / max(std20, 1e-6)
@@ -2408,8 +2587,25 @@ def run_unified_mode1_screener(
         h60 = float(np.max(h[-60:])) if n >= 20 else float(np.max(h))
         l60 = float(np.min(l[-60:])) if n >= 20 else float(np.min(l))
         pos60 = (c_now - l60) / max(h60 - l60, 1e-6) * 100.0
+        h120 = float(np.max(h[-120:])) if n >= 20 else h60
+        l120 = float(np.min(l[-120:])) if n >= 20 else l60
+        pos120 = (c_now - l120) / max(h120 - l120, 1e-6) * 100.0
+        lo5 = float(np.min(l[-5:]))
+        lo20 = float(np.min(l[-20:]))
         h20 = float(np.max(h[-20:]))
         dd20 = (c_now / max(h20, 1e-6) - 1.0) * 100.0
+        left_ice_score = float(
+            0.45 * (-z_bb)
+            + 0.35 * (-(ret5 / 100.0) / max(atr20_pct * np.sqrt(5.0), 0.005))
+            + 0.20 * (-(ret1 / 100.0) / max(atr20_pct, 0.005))
+        )
+        is_vol_bot_raw = bool(
+            pos120 <= 25.0
+            and ret20 <= -10.0
+            and (atr5_pct / max(atr20_pct, 0.005)) <= 0.65
+            and (amt5 / max(amt20, 1e-6)) <= 0.60
+            and lo5 >= lo20 * 1.005
+        )
 
         rets_all = (c / np.maximum(pre_arr, 1e-6) - 1.0) * 100.0
         zt_flags = (c >= np.round(pre_arr * 1.10, 2) - 0.005).astype(int)
@@ -2503,6 +2699,8 @@ def run_unified_mode1_screener(
             "is_fishing_trap": is_fishing_trap,
             "wick15_cnt": wick15_cnt,
             "vol_compress": round(vol_compress, 2),
+            "left_ice_score": round(left_ice_score, 2),
+            "is_vol_bot_raw": is_vol_bot_raw,
             "k_support": k_support,
             "f_vol_shrink": f_vol_shrink,
             "f_vp_corr": f_vp_corr,
@@ -2568,16 +2766,18 @@ def run_unified_mode1_screener(
         & (fdf["stretch_z"].between(-0.4, max_stretch_z))
         & (~fdf["has_dump"]) & (~fdf["is_fishing_trap"])
     )
-    is_sharp_ice = (fdf["ret5"] <= -7.5) & (fdf["ret1"].between(-2.5, 2.5)) & (fdf["vr5"] <= 0.85) & (fdf["pos60"] <= 40.0)
-    is_comp_ice = (fdf["pos60"] <= 30.0) & (fdf["vol_compress"] <= 0.70) & (fdf["vr5"] <= 0.80) & (fdf["ret1"].between(-2.0, 2.0))
-    # ① 个股周期冰点（针对个股自身节奏）
+    # ① 严格全市场批量共振·个股左侧双冰点（对齐 left_icepoint_scanner 4年实证：IS T+5 +5.57%/74%, OOS T+5 +2.99%/69%，孤立单发日一票否决）
+    ice20_cnt = int((fdf["left_ice_score"] >= 2.0).sum())
+    vbot_cnt = int(fdf["is_vol_bot_raw"].sum())
+    is_sharp_ice_res = (fdf["left_ice_score"] >= 2.3) & (ice20_cnt >= 10)
+    is_vbot_ice_res = fdf["is_vol_bot_raw"] & (vbot_cnt >= 15)
     m_stock_ice = (
         (~m_active) & (~m_trend)
-        & (is_sharp_ice | is_comp_ice)
+        & (is_sharp_ice_res | is_vbot_ice_res)
         & (~fdf["is_true_fade"]) & (~fdf["is_fishing_trap"])
         & (fdf["amt20"] >= 1.5)
     )
-    # ② 板块 4 维冰点共振（针对整条活跃主线回调见底，杜绝僵尸低额股与刚断板A杀）
+    # ② 板块 4 维左侧冰点共振（针对整条活跃主线回调见底，叠加 60 日热点记忆加分，杜绝僵尸低额股与刚断板A杀）
     m_sector_ice = (
         (~m_active) & (~m_trend)
         & fdf["theme"].isin(left_4d_themes)
@@ -2588,9 +2788,14 @@ def run_unified_mode1_screener(
         & (~fdf["is_true_fade"]) & (~fdf["is_fishing_trap"])
         & (fdf["amt20"] >= 1.2)
     )
-    # 若同时踩中「板块4维冰点 + 个股周期冰点」= 双重冰点共振，额外加 +4 分置前
+    # 板块冰点叠加 60 日热点记忆(+3分)；同时踩中「板块4维冰点 + 个股共振冰点」= 双重冰点共振(+4分)
     fdf["is_dual_ice"] = m_sector_ice & m_stock_ice
-    fdf["static_score"] = (fdf["static_score"] + np.where(fdf["is_dual_ice"], 4.0, 0.0)).round(1)
+    sec_hot_mem = m_sector_ice & ((fdf["zt60"] >= 1) | (fdf["atk40"] >= 1))
+    fdf["static_score"] = (
+        fdf["static_score"]
+        + np.where(sec_hot_mem, 3.0, 0.0)
+        + np.where(fdf["is_dual_ice"], 4.0, 0.0)
+    ).round(1)
 
     # 独立早盘观察池：🐉妖股弱转强（前3日有涨停 + 最新日放量真阴线分歧守MA20）
     m_dragon = (
@@ -2879,6 +3084,7 @@ def run_unified_mode1_screener(
         "large_cap_df": large_cap_df,
         "dragon_df": dragon_df,
         "dragon_buy_alerts": dragon_buy_alerts,
+        "lhb_heat_anchor": fetch_lhb_heat_anchor(),
         "tag_counts": tag_counts,
         "left_4d_themes": sorted(left_4d_themes),
     }

@@ -390,6 +390,24 @@ def render_mode1_unified_panel(
         # === 独立子区 2：🐉 妖股弱转强 · 早盘竞价 & 前5分钟果断买点引擎 ===
         st.divider()
         st.markdown("#### 🐉 妖股弱转强 · 09:25 竞价 & 开盘前 5 分钟果断买点池")
+        lhb_anc = m1_res.get("lhb_heat_anchor") or {}
+        if lhb_anc.get("ok"):
+            sec_tags = [
+                f"**{s['theme']}**(`{s['net_yi']:+.1f}亿` · {'/'.join(s['reps'])})"
+                for s in (lhb_anc.get("top_sectors") or [])
+            ]
+            sec_line = f"\n\n🧭 **游资净买认准方向**：{' ｜ '.join(sec_tags)}" if sec_tags else ""
+            lhb_body = (
+                f"**{lhb_anc['heat_label']}**（`{lhb_anc['trade_date']}` 上榜 {lhb_anc['lhb_cnt']} 家 · "
+                f"总买 `{lhb_anc['tot_buy_yi']:.1f}亿` / 总卖 `{lhb_anc['tot_sell_yi']:.1f}亿` / 净 `{lhb_anc['tot_net_yi']:+.1f}亿` · *仅作超短热度锚定，不参与选股排序*）\n\n"
+                f"👉 {lhb_anc['action_hint']}{sec_line}"
+            )
+            if lhb_anc.get("heat_level") == "cold":
+                st.warning(lhb_body)
+            elif lhb_anc.get("heat_level") == "hot":
+                st.success(lhb_body)
+            else:
+                st.info(lhb_body)
         st.caption(
             "📌 **实证铁律（16,037 笔纯主板 10cm 盲测）**：前 3 日涨停 + 昨日放量阴线分歧守 MA20；"
             "**只在次日 `09:25~09:35` 果断决断**：①小低开 `-3.5%~-0.5%` 站稳均价 ②高开 `+2.5%~+6.0%` 不破开盘 ③平/微高开前 5 分钟放量涨超开盘 `+1.2%` 且站稳均价 —— **达标直接触发 `🚨 立即买入`，走弱直接放弃，绝不拖到尾盘追！**"
