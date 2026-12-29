@@ -34,17 +34,21 @@ from monitor.sector_clock import (
 from monitor.watchlist_bus import (
     POSITION_STATUS_OPTIONS,
     WATCH_MODE_OPTIONS,
+    autofill_watch_stock_info,
     clear_watch_radar,
     list_watch_radar_live,
+    load_a_share_search_catalog,
     push_to_watch_radar,
     record_reverse_t_sell,
     remove_from_watch_radar,
+    remove_many_from_watch_radar,
     run_ai_dynamic_watch_cycle,
     send_test_desktop_notification,
+    toggle_watch_ambush_flag,
     update_watch_prices,
 )
 from app.views.unified_screener_panels import (
-    render_catalyst_pool_embedded,
+    render_auction_top20_panel,
     render_layer1_global_header,
     render_mode1_unified_panel,
     render_mode2_intraday_attack_panel,
@@ -400,54 +404,219 @@ def _render_live_radar_panel(
             else:
                 st.success(f"🔔 {al['message']}")
 
-    if live_df.empty:
-        st.info("盯盘队列为空。请在「今日选股」页勾选候选股后点击【推送到 AI 盯盘雷达】，或在下方手工添加。")
-    else:
-        show_live = live_df.copy()
-        ev = st.dataframe(
-            show_live,
-            use_container_width=True,
-            hide_index=True,
-            height=min(620, 46 + 36 * len(show_live)),
-            on_select="rerun",
-            selection_mode="single-row",
-            key="live_watch_df_sel",
+    _render_watch_table_and_actions(live_df, key_suffix="live")
+
+
+def _render_watch_table_and_actions(live_df: pd.DataFrame, key_suffix: str = "live") -> None:
+    """统一盯盘表格 + 勾选即删单只/多只 + 一键切换笃定埋伏 + 选中即编辑持仓/锚点 + 点击展开日K与AI诊断."""
+    if live_df is None or live_df.empty:
+        st.info("盯盘队列为空。请在上方 **🔍 搜索股票自动载入导入**，或在「策略选股」页勾选推送。")
+        return
+
+    show_live = live_df.copy()
+    ev = st.dataframe(
+        show_live,
+        use_container_width=True,
+        hide_index=True,
+        height=min(560, 46 + 36 * len(show_live)),
+        on_select="rerun",
+        selection_mode="multi-row",
+        key=f"live_watch_df_sel_{key_suffix}",
+    )
+    sel_rows = (ev.get("selection") or {}).get("rows") or []
+    prev_watch_sel = st.session_state.get("watch_prev_sel_rows", [])
+    st.session_state["watch_prev_sel_rows"] = list(sel_rows)
+
+    sel_syms = [str(show_live.iloc[i]["代码"]) for i in sel_rows if 0 <= i < len(show_live) and "代码" in show_live.columns]
+    sel_names = [str(show_live.iloc[i].get("名称", "")) for i in sel_rows if 0 <= i < len(show_live)]
+
+    # 快捷操作条：支持直接删除单只/多只、切换笃定埋伏特权（不用再翻到底下拉下拉框！）
+    ac1, ac2, ac3, ac4 = st.columns([1.35, 1.35, 1.25, 2.2])
+    if ac1.button(
+        f"🗑️ 删除选中 ({len(sel_syms)}只)" if sel_syms else "🗑️ 勾选行后可一键删除",
+        disabled=len(sel_syms) == 0,
+        use_container_width=True,
+        key=f"watch_del_sel_{key_suffix}",
+    ):
+        cnt_del = remove_many_from_watch_radar(sel_syms)
+        st.session_state.pop("latest_watch_df", None)
+        st.toast(f"🗑️ 已从盯盘列表移出 {cnt_del} 只标的：{'、'.join(sel_names)}")
+        st.rerun()
+    if ac2.button(
+        f"⭐ 设为笃定埋伏 ({len(sel_syms)}只)",
+        disabled=len(sel_syms) == 0,
+        use_container_width=True,
+        key=f"watch_ambush_on_{key_suffix}",
+        help="设为「⭐笃定埋伏·免板块考核」，AI 盯盘台不会因为当天板块偏弱而劝退买点",
+    ):
+        toggle_watch_ambush_flag(sel_syms, enable=True)
+        st.session_state.pop("latest_watch_df", None)
+        st.toast(f"⭐ 已设为笃定埋伏(免板块考核)：{'、'.join(sel_names)}")
+        st.rerun()
+    if ac3.button(
+        "📡 恢复常规考核",
+        disabled=len(sel_syms) == 0,
+        use_container_width=True,
+        key=f"watch_ambush_off_{key_suffix}",
+    ):
+        toggle_watch_ambush_flag(sel_syms, enable=False)
+        st.session_state.pop("latest_watch_df", None)
+        st.toast(f"📡 已恢复常规板块参考：{'、'.join(sel_names)}")
+        st.rerun()
+    ac4.caption("💡 勾选任意行：可直接 **删除单只/多只**、**编辑持仓与点位**，并自动展开下方 **日K线 & AI 深度诊断**。")
+
+    if sel_rows and "代码" in show_live.columns:
+        rr = show_live.iloc[sel_rows[-1]]
+        cur_sym = str(rr["代码"])
+        cur_name = str(rr.get("名称", cur_sym))
+        cur_pos = str(rr.get("持仓状态", "空仓观察"))
+        cur_mode = str(rr.get("决策模式", "盘中实时盯盘"))
+        cur_cost = float(pd.to_numeric(rr.get("参考成本", 0), errors="coerce") or 0.0)
+        cur_buy = float(pd.to_numeric(rr.get("AI动态买点", 0), errors="coerce") or 0.0)
+        cur_def = float(pd.to_numeric(rr.get("AI动态防守", 0), errors="coerce") or 0.0)
+        cur_tp = float(pd.to_numeric(rr.get("AI动态止盈", 0), errors="coerce") or 0.0)
+        cur_rt = float(pd.to_numeric(rr.get("今日反T高抛价", 0), errors="coerce") or 0.0)
+
+        with st.expander(f"⚙️ 快捷修改当前选中：{cur_name} ({cur_sym}) 的持仓状态 / 成本 / 买卖锚点 / 反T", expanded=False):
+            e1, e2, e3, e4, e5, e6 = st.columns([1.25, 1.35, 1.0, 1.0, 1.0, 1.0])
+            pos_idx = POSITION_STATUS_OPTIONS.index(cur_pos) if cur_pos in POSITION_STATUS_OPTIONS else 0
+            mode_idx = WATCH_MODE_OPTIONS.index(cur_mode) if cur_mode in WATCH_MODE_OPTIONS else 0
+            new_pos = e1.selectbox("持仓状态", options=POSITION_STATUS_OPTIONS, index=pos_idx, key=f"ed_pos_{cur_sym}_{key_suffix}")
+            new_mode = e2.selectbox("交易模式", options=WATCH_MODE_OPTIONS, index=mode_idx, key=f"ed_mode_{cur_sym}_{key_suffix}")
+            new_cost = e3.number_input("参考成本", min_value=0.0, value=cur_cost, step=0.05, key=f"ed_cost_{cur_sym}_{key_suffix}")
+            new_buy = e4.number_input("买点/低吸", min_value=0.0, value=cur_buy, step=0.05, key=f"ed_buy_{cur_sym}_{key_suffix}")
+            new_def = e5.number_input("防守止损", min_value=0.0, value=cur_def, step=0.05, key=f"ed_def_{cur_sym}_{key_suffix}")
+            new_tp = e6.number_input("目标止盈", min_value=0.0, value=cur_tp, step=0.05, key=f"ed_tp_{cur_sym}_{key_suffix}")
+            eb1, eb2, eb3, eb4 = st.columns([1.2, 1.1, 1.1, 1.2])
+            if eb1.button("💾 保存点位与状态", type="primary", use_container_width=True, key=f"ed_save_{cur_sym}_{key_suffix}"):
+                update_watch_prices(cur_sym, new_buy, new_def, new_tp, position_status=new_pos, cost_price=new_cost, watch_mode=new_mode)
+                st.session_state.pop("latest_watch_df", None)
+                st.toast(f"✅ 已更新 {cur_name}({cur_sym}) 状态与锚点")
+                st.rerun()
+            new_rt = eb2.number_input("反T高抛价", min_value=0.0, value=cur_rt, step=0.05, label_visibility="collapsed", key=f"ed_rt_{cur_sym}_{key_suffix}")
+            if eb3.button("⚡ 保存/清反T", use_container_width=True, key=f"ed_rt_btn_{cur_sym}_{key_suffix}", help="输入>0记录今日高抛价，输入0清除反T记录"):
+                record_reverse_t_sell(cur_sym, new_rt)
+                st.session_state.pop("latest_watch_df", None)
+                st.toast(f"⚡ 已更新 {cur_name} 反T记录为 {new_rt:.2f}")
+                st.rerun()
+            if eb4.button(f"🗑️ 移出 {cur_name}", use_container_width=True, key=f"ed_rm_{cur_sym}_{key_suffix}"):
+                remove_from_watch_radar(cur_sym)
+                st.session_state.pop("latest_watch_df", None)
+                st.toast(f"🗑️ 已移出 {cur_name}({cur_sym})")
+                st.rerun()
+
+        st.markdown("<div id='watch-kline-anchor'></div>", unsafe_allow_html=True)
+        with st.expander(f"📈 本地日K线 & 🤖 AI 诊断：{cur_name} ({cur_sym})", expanded=True):
+            wa1, wa2, wa3 = st.columns([2.3, 0.9, 1.3])
+            wa1.caption(f"当前选中：**{cur_name} ({cur_sym})** · 现价 `{rr.get('现价', '-')}` · 买 `{cur_buy:.2f}` / 防 `{cur_def:.2f}` / 盈 `{cur_tp:.2f}`")
+            w_days = wa2.selectbox("周期", options=[60, 90, 120, 250], index=2, format_func=lambda x: f"近 {x} 日", key=f"watch_kdays_{key_suffix}")
+            run_ai_watch = wa3.button(
+                f"🤖 AI 深度诊断 {cur_name}",
+                type="primary",
+                use_container_width=True,
+                key=f"watch_ai_btn_{cur_sym}_{key_suffix}",
+            )
+            _render_ai_stock_diagnosis_panel(
+                symbol=cur_sym,
+                name=cur_name,
+                row_context=rr.to_dict(),
+                market_context=st.session_state.get("sector_clock_res"),
+                key_prefix="watch",
+                trigger_now=run_ai_watch,
+            )
+            _render_local_daily_kline(
+                symbol=cur_sym,
+                name=cur_name,
+                buy_price=cur_buy,
+                defense_price=cur_def,
+                target_price=cur_tp,
+                days=int(w_days),
+            )
+        if sel_rows != prev_watch_sel:
+            _scroll_to_anchor("watch-kline-anchor")
+
+
+def _render_quick_search_import_bar(quote_source: str = "tencent") -> None:
+    """顶部常驻：🔍 搜股（支持代码/名称模糊检索）→ 自动载入实时价/板块/均线/建议点位 → 一键导入盯盘列表."""
+    with st.container(border=True):
+        catalog = load_a_share_search_catalog()
+        opt_labels = [""] + [x["label"] for x in catalog]
+        label_to_sym = {x["label"]: x["symbol"] for x in catalog}
+
+        s1, s2 = st.columns([2.6, 1.4])
+        picked_lbl = s1.selectbox(
+            "🔍 搜索股票并自动载入（支持输入代码或中文简称，如 002520 / 日发 / 人民网）",
+            options=opt_labels,
+            index=0,
+            placeholder="输入 6 位代码或股票简称快速搜索...",
+            key="watch_search_pick",
         )
-        sel_rows = (ev.get("selection") or {}).get("rows") or []
-        prev_watch_sel = st.session_state.get("watch_prev_sel_rows", [])
-        st.session_state["watch_prev_sel_rows"] = list(sel_rows)
-        if sel_rows and "代码" in show_live.columns:
-            rr = show_live.iloc[sel_rows[0]]
-            st.markdown("<div id='watch-kline-anchor'></div>", unsafe_allow_html=True)
-            with st.expander(f"📈 本地日K线 & 🤖 AI 诊断：{rr.get('名称', '')} ({rr['代码']})", expanded=True):
-                wa1, wa2 = st.columns([3.2, 1.4])
-                wa1.caption(f"当前选中：**{rr.get('名称', '')} ({rr['代码']})** · 可一键调用 AI 结合日K/均线/大盘做深度诊断")
-                run_ai_watch = wa2.button(
-                    f"🤖 AI 深度诊断 {rr.get('名称', '')}",
-                    type="primary",
-                    use_container_width=True,
-                    key=f"watch_ai_btn_{rr['代码']}",
-                )
-                _render_ai_stock_diagnosis_panel(
-                    symbol=str(rr["代码"]),
-                    name=str(rr.get("名称", "")),
-                    row_context=rr.to_dict(),
-                    market_context=st.session_state.get("sector_clock_res"),
-                    key_prefix="watch",
-                    trigger_now=run_ai_watch,
-                )
-                _render_local_daily_kline(
-                    symbol=str(rr["代码"]),
-                    name=str(rr.get("名称", "")),
-                    buy_price=float(pd.to_numeric(rr.get("AI动态买点", 0), errors="coerce") or 0),
-                    defense_price=float(pd.to_numeric(rr.get("AI动态防守", 0), errors="coerce") or 0),
-                    target_price=float(pd.to_numeric(rr.get("AI动态止盈", 0), errors="coerce") or 0),
-                    days=120,
-                )
-            if sel_rows != prev_watch_sel:
-                _scroll_to_anchor("watch-kline-anchor")
-        else:
-            st.caption("💡 点击上方盯盘表格任意一行，即可自动跳转到下方展开该股本地日K线与买卖锚线。")
+        raw_code_fb = s2.text_input(
+            "或直接输代码回车",
+            placeholder="如 603000",
+            key="watch_search_raw_code",
+        )
+
+        target_sym = label_to_sym.get(picked_lbl, "")
+        if not target_sym and raw_code_fb.strip():
+            rc = raw_code_fb.strip().upper()
+            if "." not in rc and len(rc) == 6 and rc.isdigit():
+                target_sym = f"{rc}.SH" if rc.startswith(("6", "5")) else f"{rc}.SZ"
+            elif "." in rc:
+                target_sym = rc
+
+        if not target_sym:
+            return
+
+        cache_info = st.session_state.get("watch_autofill_info") or {}
+        if cache_info.get("symbol") != target_sym:
+            with st.spinner(f"正在自动载入 {target_sym} 实时行情、所属板块与技术支撑位..."):
+                cache_info = autofill_watch_stock_info(target_sym, quote_source=quote_source)
+            st.session_state["watch_autofill_info"] = cache_info
+
+        if not cache_info.get("ok"):
+            st.warning(cache_info.get("error") or f"未能载入 {target_sym} 信息")
+            return
+
+        cap_txt = f" · 市值 `{cache_info['total_cap_yi']:.0f}亿`" if cache_info.get("total_cap_yi", 0) > 0 else ""
+        st.caption(
+            f"✅ 已自动载入：**{cache_info['name']} ({cache_info['symbol']})** ｜ 板块 `{cache_info['industry']}`{cap_txt} ｜ "
+            f"现价 **`{cache_info['now_price']:.2f}`** (`{cache_info['pct']:+.2f}%`) · 均价 `{cache_info['avg_price']:.2f}` ｜ "
+            f"MA5 `{cache_info['ma5']:.2f}` / MA10 `{cache_info['ma10']:.2f}` / MA20 `{cache_info['ma20']:.2f}`"
+        )
+
+        # 按当前选中股票 key 动态隔离，换一只股票自动重置为新股票的智能预填点位！
+        sk = cache_info["symbol"]
+        f1, f2, f3, f4, f5, f6 = st.columns([1.2, 1.25, 0.95, 0.95, 0.95, 0.95])
+        imp_pos = f1.selectbox("持仓状态", options=POSITION_STATUS_OPTIONS, index=0, key=f"imp_pos_{sk}")
+        imp_mode = f2.selectbox("交易模式", options=WATCH_MODE_OPTIONS, index=0, key=f"imp_mode_{sk}")
+        imp_cost = f3.number_input("参考成本", min_value=0.0, value=0.0 if imp_pos == "空仓观察" else float(cache_info["now_price"]), step=0.05, key=f"imp_cost_{sk}")
+        imp_buy = f4.number_input("买点/低吸", min_value=0.0, value=float(cache_info["buy_price"]), step=0.05, key=f"imp_buy_{sk}")
+        imp_def = f5.number_input("防守止损", min_value=0.0, value=float(cache_info["defense_price"]), step=0.05, key=f"imp_def_{sk}")
+        imp_tp = f6.number_input("第一止盈", min_value=0.0, value=float(cache_info["target_price"]), step=0.05, key=f"imp_tp_{sk}")
+
+        g1, g2, g3 = st.columns([1.5, 1.4, 1.8])
+        is_ambush_imp = g1.checkbox("⭐ 设为笃定埋伏（免板块考核）", value=False, key=f"imp_amb_{sk}")
+        if g2.button(f"➕ 一键导入 {cache_info['name']} 到盯盘列表", type="primary", use_container_width=True, key=f"imp_add_btn_{sk}"):
+            src_lbl = "⭐笃定埋伏(免板块考核) | 搜索自选导入" if is_ambush_imp else "搜索自选导入"
+            push_to_watch_radar([{
+                "symbol": cache_info["symbol"],
+                "name": cache_info["name"],
+                "source_strategy": src_lbl,
+                "position_status": imp_pos,
+                "watch_mode": imp_mode,
+                "cost_price": float(imp_cost),
+                "buy_price": float(imp_buy),
+                "defense_price": float(imp_def),
+                "target_price": float(imp_tp),
+                "risk_summary": f"自动载入导入({cache_info['industry']} · MA10={cache_info['ma10']:.2f}/MA20={cache_info['ma20']:.2f})",
+            }])
+            st.session_state.pop("latest_watch_df", None)
+            st.toast(f"✅ 已将 {cache_info['name']} ({cache_info['symbol']}) 导入盯盘列表！")
+            st.rerun()
+        if g3.button("🔄 刷新该股实时价", use_container_width=True, key=f"imp_ref_{sk}"):
+            st.session_state.pop("watch_autofill_info", None)
+            st.rerun()
 
 
 def _render_three_scenarios_tab() -> None:
@@ -1676,7 +1845,10 @@ def render_screener_and_watch() -> None:
             st.session_state.pop("watch_ai_cycle", None)
             st.rerun()
 
-        # 实时盯盘区
+        # 顶部常驻：🔍 搜股自动载入（代码/简称模糊检索 → 自动带出实时现价/均价/均线/默认三锚点 → 一键导入盯盘列表）
+        _render_quick_search_import_bar(quote_source=quote_source)
+
+        # 实时盯盘区（实时刷新 / 单次刷新 / 缓存态统一共用可多选删除、改锚点、点开K线的交互表格）
         if watch_enabled and run_every is not None:
             @st.fragment(run_every=run_every)
             def _auto_radar() -> None:
@@ -1699,10 +1871,7 @@ def render_screener_and_watch() -> None:
             )
         else:
             cached_df = st.session_state.get("latest_watch_df")
-            if cached_df is None or cached_df.empty:
-                st.info("盯盘队列为空。请在「策略选股」页跑出候选股后点击【一键推送到盯盘雷达】，或在下方手工添加。")
-            else:
-                st.dataframe(cached_df, use_container_width=True, hide_index=True)
+            _render_watch_table_and_actions(cached_df, key_suffix="cached")
 
         # 展示最近一次 AI 结合大盘与板块的动态研判结论 + 锚点变动日志
         ai_cycle = st.session_state.get("watch_ai_cycle")
@@ -1741,71 +1910,7 @@ def render_screener_and_watch() -> None:
                 )
 
         st.divider()
-        with st.expander("⚙️ 手工添加盯盘标的 / 设置持仓状态、决策模式与参考成本"):
-            m1, m2, m3, m4, m4b = st.columns([1.0, 1.0, 1.2, 1.3, 1.0])
-            m_sym = m1.text_input("代码 (如 002222)", key="manual_watch_sym")
-            m_name = m2.text_input("名称", key="manual_watch_name")
-            m_pos = m3.selectbox("持仓状态（不传手数）", options=POSITION_STATUS_OPTIONS, index=0, key="manual_watch_pos")
-            m_mode = m4.selectbox("交易决策模式", options=WATCH_MODE_OPTIONS, index=0, key="manual_watch_mode")
-            m_cost = m4b.number_input("参考成本价", min_value=0.0, value=0.0, step=0.1, key="manual_watch_cost")
-
-            m5, m6, m7, m8 = st.columns([1.2, 1.2, 1.2, 1.3])
-            m_buy = m5.number_input("初始买点/低吸位", min_value=0.0, value=0.0, step=0.1, key="manual_watch_buy")
-            m_def = m6.number_input("初始防守位", min_value=0.0, value=0.0, step=0.1, key="manual_watch_def")
-            m_tp = m7.number_input("初始止盈位", min_value=0.0, value=0.0, step=0.1, key="manual_watch_tp")
-            if m8.button("保存/加入"):
-                if m_sym.strip():
-                    push_to_watch_radar([{
-                        "symbol": m_sym.strip(),
-                        "name": m_name.strip() or m_sym.strip(),
-                        "source_strategy": "手工持仓/自选",
-                        "position_status": m_pos,
-                        "watch_mode": m_mode,
-                        "cost_price": m_cost,
-                        "buy_price": m_buy,
-                        "defense_price": m_def,
-                        "target_price": m_tp,
-                        "risk_summary": "手工加入",
-                    }])
-                    st.session_state.pop("latest_watch_df", None)
-                    st.rerun()
-
-            cur_df = st.session_state.get("latest_watch_df")
-            if cur_df is not None and not cur_df.empty:
-                st.markdown("**修改已有标的的持仓状态 / 决策模式 / 锚点**：")
-                u1, u2, u2b, u3 = st.columns([1.2, 1.3, 1.4, 1.1])
-                u_sym = u1.selectbox("选择标的", [""] + cur_df["代码"].tolist())
-                u_pos = u2.selectbox("持仓状态", options=POSITION_STATUS_OPTIONS, index=0, key="upd_pos")
-                u_mode = u2b.selectbox("交易决策模式", options=WATCH_MODE_OPTIONS, index=0, key="upd_mode")
-                u_cost = u3.number_input("参考成本价", min_value=0.0, value=0.0, step=0.1, key="upd_cost")
-                u4, u5, u6, u7 = st.columns([1.2, 1.2, 1.2, 1.2])
-                u_buy = u4.number_input("新买点/低吸", min_value=0.0, value=0.0, step=0.1, key="upd_buy")
-                u_def = u5.number_input("新防守位", min_value=0.0, value=0.0, step=0.1, key="upd_def")
-                u_tp = u6.number_input("新止盈位", min_value=0.0, value=0.0, step=0.1, key="upd_tp")
-                if u_sym and u7.button("更新状态与点位"):
-                    update_watch_prices(u_sym, u_buy, u_def, u_tp, position_status=u_pos, cost_price=u_cost, watch_mode=u_mode)
-                    st.session_state.pop("latest_watch_df", None)
-                    st.rerun()
-
-                st.markdown("**⚡ 记录/清除今日高偏离反T高抛价**（记录后，现价较该价回落 ≥2.0% 且守住防守位时自动触发接回提醒）：")
-                rt1, rt2, rt3, rt4 = st.columns([1.4, 1.2, 1.2, 1.2])
-                rt_sym = rt1.selectbox("选择反T标的", [""] + cur_df["代码"].tolist(), key="rt_sym_sel")
-                rt_px = rt2.number_input("今日高抛成交价", min_value=0.0, value=0.0, step=0.05, key="rt_sell_px")
-                if rt_sym and rt3.button("记录反T高抛价", key="btn_set_rt"):
-                    record_reverse_t_sell(rt_sym, rt_px)
-                    st.session_state.pop("latest_watch_df", None)
-                    st.rerun()
-                if rt_sym and rt4.button("清除反T记录", key="btn_clr_rt"):
-                    record_reverse_t_sell(rt_sym, 0.0)
-                    st.session_state.pop("latest_watch_df", None)
-                    st.rerun()
-
-                del_sym = st.selectbox("移出单只标的", [""] + cur_df["代码"].tolist())
-                if del_sym and st.button("移出选中标的"):
-                    remove_from_watch_radar(del_sym)
-                    st.session_state.pop("latest_watch_df", None)
-                    st.rerun()
-
-        st.divider()
-        with st.expander("🌟 特殊利好重点监控分组（点击展开 / 5秒独立刷新）", expanded=False):
-            render_catalyst_pool_embedded()
+        render_auction_top20_panel(
+            render_kline_fn=_render_local_daily_kline,
+            render_ai_diag_fn=_render_ai_stock_diagnosis_panel,
+        )

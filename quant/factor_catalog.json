@@ -385,19 +385,19 @@
       "code_refs": ["monitor/sector_clock.py:run_three_scenarios_scanner", "quant/historical_screener.py:_scan_v26_three_tier_pit"],
       "default_params": {"wick_ratio": 0.55, "wick_cnt_15d": 3, "vp_corr_floor": -0.45, "pos60_floor": 70.0},
       "sweep_grid": {"wick_cnt_15d": [2, 3, 4], "vp_corr_floor": [-0.35, -0.45, -0.55]},
-      "empirical_findings": "33,936笔实证：命中该特征标的T+2大亏率翻倍(IS 7.7% vs 3.9%, OOS 11.7% vs 7.6%)，精准拦截12-28野马电池跌停案"
+      "empirical_findings": "33,936笔早期实证大亏率翻倍；2024-2026 V2.8.3完整四层消融进一步铁证必须维持全位置一票否决：保留一票否决三年+100.87%/回撤-13.91%/夏普+1.52，改为仅高位否决+低位扣4分骤降至+68.99%，全改软扣分(低3/高10)仅+71.04%，完全不管崩盘至+37.28%"
     },
     {
       "factor_id": "Mode1_Unified_V2_Ranker",
-      "name": "模式一日K优质股V2实证100分排序与盘中验真修正",
+      "name": "模式一日K优质股V2.8.3实证100分排序与双层个股冰点融合",
       "category": "multi_factor_ranker",
       "status": "active",
       "direction": "higher_better",
-      "formula": "0.60*(0.50*VP_Golden+0.28*Ret_Signed_Amt_20+0.22*VSA) + 0.25*Shape_Shrink_Support + 0.15*LowPos_Chip_Mem + Intraday_Verify_Delta(-25..+10)",
-      "code_refs": ["monitor/sector_clock.py:run_unified_mode1_screener", "monitor/sector_clock.py:compute_dynamic_sector_clock", "app/views/unified_screener_panels.py:render_mode1_unified_panel"],
-      "default_params": {"w_vp": 0.60, "w_shape": 0.25, "w_chip": 0.15, "verify_broken_delta": -25.0, "tp1_pct": 7.0, "dual_ice_bonus": 4.0, "max_per_theme": 2},
-      "sweep_grid": {"w_vp": [0.50, 0.60, 0.70], "tp1_pct": [6.5, 7.0, 8.5]},
-      "empirical_findings": "2024-2026严格PIT四层闭环(校准第一层+V2排序+分批止盈50%/保本移动止损)连续三年全正：2024 +27.97%/2025 +19.48%/2026熊市+17.91%，三年总计+80.29%(基准+14.56%)、最大回撤-15.66%、夏普+1.33、盈亏比1.87；已融合💎板块4维冰点与🧊个股周期冰点双轨(+4分双冰点共振)及同板块<=2只上限"
+      "formula": "0.60*(0.50*VP_Golden+0.28*Ret_Signed_Amt_20+0.22*VSA) + 0.25*Shape_Shrink_Support + 0.15*LowPos_BearOv_Wyckoff + SuperResonanceIce(+5) + SectorIceHotMem(+3) + DualIce(+4) + Intraday_Verify_Delta(-25..+10)",
+      "code_refs": ["monitor/sector_clock.py:run_unified_mode1_screener", "quant/historical_screener.py:_scan_mode1_v2_pit", "app/views/unified_screener_panels.py:render_mode1_unified_panel"],
+      "default_params": {"w_vp": 0.60, "w_shape": 0.25, "w_chip": 0.15, "verify_broken_delta": -25.0, "tp1_pct": 7.0, "super_res_ice_bonus": 5.0, "dual_ice_bonus": 4.0, "max_per_theme": 2, "exclude_large_from_main": false},
+      "sweep_grid": {"w_vp": [0.50, 0.60, 0.70], "tp1_pct": [6.5, 7.0, 8.5], "super_res_ice_bonus": [3.0, 5.0, 7.0]},
+      "empirical_findings": "2024-2026全主板2365股186.8万行严格PIT消融实证(扣双边0.25%+校准第一层++7%半仓移动止损)：V2.8.2仅留83笔严格共振冰点且强踢>=300亿中军导致弹性主榜三年仅+14.93%、全池+64.38%(2026熊市-0.2%)；V2.8.3融合双层个股冰点(❄️全市场批量共振冰点+5分[OOS胜率59.0%/T+5+1.09%] + 🧊低位缩量底防熊市迫追高位)并恢复全池公平排序后，三年总计飙升至+100.87%(超额+86.31%)、最大回撤降至-13.91%、夏普+1.52(2024 +37.5%/2025 +23.5%/2026熊市+18.2%，胜率44.0%/盈亏比1.95)；勾选<300亿弹性模式三年亦达+88.88%(2025 +35.1%/2026 +22.4%，盈亏比2.04)"
     },
     {
       "factor_id": "Bear_Overhead_Wyckoff_DryUp",
@@ -434,6 +434,42 @@
       "default_params": {"window": 20},
       "sweep_grid": {},
       "empirical_findings": "2023-2026全主板10cm近300万行盲测证伪：RS_20 OOS 5d IC=-0.0634(ICIR -0.406)、DownDay_Alpha_20 OOS IC=-0.0406；即便限定大盘大跌日(<-1.5%)+低位非僵尸(13.8万笔)，放量逆势红T+5均亏-0.59%(胜率43.3%)全场垫底，而顺势深杀(<=-4%)T+5均赚+0.98%(胜率55.9%)全场第一。已淘汰归档，严禁加入正向排序"
+    },
+    {
+      "factor_id": "N_Shape_Short_Pullback",
+      "name": "涨停后2~5日短周期N字缩量回踩潜伏",
+      "category": "pattern_and_structure",
+      "status": "deprecated",
+      "direction": "negative_alpha",
+      "formula": "days_since_zt in [2,5] & close >= zt_low*0.99 & vr5 <= 0.95 & close/zt_close - 1 in [-10%, +4%]",
+      "code_refs": ["monitor/sector_clock.py:run_unified_mode1_screener"],
+      "default_params": {"min_days_since_zt": 6, "zt5_veto": true},
+      "sweep_grid": {"days_since_zt": [2, 3, 4, 5, 6]},
+      "empirical_findings": "2024-2026全主板10cm 31,332笔严格PIT实证(扣0.25%)：短周期N字回踩全样本OOS T+5 -0.59%(胜42.5%)，且洗盘天数越短越亏（第2天OOS -0.94%/第3天-0.66%/第4-5天-0.54%）；连板妖股N字仅2024有效(+1.55%)、OOS 2025-2026大幅反转(-0.85%/胜41.2%)。证实模式一硬锁 zt5==0 有效避开浮筹未净收割坑；仅「低位首板(pos60<=55%)+极致缩量(vr5<=0.75 & dryup<=0.45)+守MA20」OOS勉强翻正(+0.09%/胜45.8%)，已由现行🔥活跃回踩+🌀威科夫洗盘(第6日起)与模式二盘中点火覆盖"
+    },
+    {
+      "factor_id": "FakeBreak_SectorResonance_T1",
+      "name": "缩量假破位洗盘×次日早盘板块共振全局重排激活",
+      "category": "sector_resonance",
+      "status": "active",
+      "direction": "higher_better",
+      "formula": "Yesterday: active_gene & ret1 in [-5.0%,-3.5%) & vr5<=1.05 & close>=ma20*0.97 & !fishing_trap; Today(live): theme_resonating & (open_pct>=0 | (pct>=0.5 & vs_vwap>=0)) -> +18.0 rerank; normal pool in resonating theme & strong -> +12.0 rerank",
+      "code_refs": ["monitor/sector_clock.py:run_unified_mode1_screener", "app/views/unified_screener_panels.py:render_mode1_unified_panel"],
+      "default_params": {"fake_ret1_min": -5.0, "fake_ma20_tol": 0.97, "fake_res_bonus": 18.0, "normal_res_bonus": 12.0, "theme_avg_pct_min": 0.40, "theme_red_min": 58.0},
+      "sweep_grid": {"fake_res_bonus": [12.0, 18.0, 22.0], "normal_res_bonus": [8.0, 12.0, 15.0]},
+      "empirical_findings": "2024-2026全主板严格PIT实证(次日09:25开盘买->T+5收盘卖，扣0.25%)：无共振假破位OOS T+5仅-0.02%(尾盘盲买拖累三年收益至+65%)，但「昨日缩量假破位+次日早盘板块共振红开」2024 IS T+5 +1.91%(胜50.0%)、2025-2026 OOS T+5 +1.94%(胜53.2%)高度一致零衰减！普通底池命中早盘共振OOS T+5亦达+0.42%(胜47.3%，跑赢基准+0.52%)"
+    },
+    {
+      "factor_id": "HigherLow_BigN_TurnUp",
+      "name": "全ATR自适应抬底大N字缩量洗盘×实体反包拐头×主线热度分位",
+      "category": "pattern_and_structure",
+      "status": "active",
+      "direction": "higher_better",
+      "formula": "BigN_Score = 0.25*clip(hl_atr/1.5,0,1)*100 + 0.25*(0.65*clip((0.85-dry)/0.55,0,1)+0.35*clip((45-bear_ov20)/45,0,1))*100 + 0.25*(0.55*turn_strength+0.45*clip(engulf/1.4,0,1))*100 + 0.25*theme_heat_pct; Core soul gate: real volume surge bar within [2,10]d + higher_low(hl_atr>0) + dd_atr in [0.7,4.5] + neg_cnt3>=2 + engulf>=0.90 + amt>=prev_amt*1.05",
+      "code_refs": ["monitor/sector_clock.py:_compute_adaptive_bign_features", "monitor/sector_clock.py:run_unified_mode1_screener", "quant/historical_screener.py:_scan_mode1_v2_pit", "app/views/unified_screener_panels.py:render_mode1_unified_panel", "app/views/research_hub.py:_render_time_machine_tab"],
+      "default_params": {"surge_window": [2, 10], "surge_atr_mult": 1.35, "turn_atr_range": [0.85, 2.30], "engulf_min": 0.90, "min_score_select": 72.0},
+      "sweep_grid": {"min_score_select": [65.0, 72.0, 75.0], "mode": ["strict_atr_v1", "dual_scale_closevol", "v2_dry_engulf_comp"]},
+      "empirical_findings": "2024-2026全主板186.8万行严格PIT四组对照实证(扣0.25%)：(1)严选ATR20真起爆阳V1(n=1444)：单因子最纯，2024 IS T+5 +1.29%(胜58.9%)/>=65分+1.99%(胜60.2%)，2025-2026 OOS >=72+开闸+0.72%/>=75+强拐头+开闸+1.06%(胜47.5%)，2026-12-08精挑19只含#1法拉电子/#2秦川机床(机器人)；(2)泛化Swing区间高点(去掉真起爆阳，n=8680)：证伪，2024 IS骤降至-0.28%~-1.53%，证明「主力真放量起爆阳」不可丢；(3)双尺度CloseVol×Robust_ATR(n=4995)与极致缩量强反包补偿V2(n=4861，精准抓出12-08日发精机#27)：纯独立跑低吸止损闭环因T+1/T+2追阳回吐(-0.22%)反亏-21.17%(回撤-30%)，但>=72分融合进V2.8.3四层闭环后，三年收益由基准+86.45%升至+94.45%(夏普+1.33->+1.42，2025 +20.8%->+25.4%，2026熊市+12.4%->+18.0%，代价为回撤-13.91%->-16.45%)。最佳用法：独立「📈自适应大N拐头雷达」配合次日早盘分时回踩均线低吸/板块共振，或>=72分精选融合主榜"
     }
   ]
 }

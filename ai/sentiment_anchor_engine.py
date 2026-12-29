@@ -33,7 +33,9 @@ from data_provider.supplement_fetcher import (
 from monitor.zt_summary import STANDARD_THEMES
 
 NEWS_BRIEF_BASE_URL = "https://daily-news-brief-theta.vercel.app"
-PREMARKET_PLAN_FILE = BASE_DIR / "data" / "premarket_anchor_plan.json"
+# 跨设备 Git 同步持久化路径（纯公开盘前策略锚定，不含任何密钥或隐私信息）
+PREMARKET_PLAN_FILE = BASE_DIR / "state" / "premarket_anchor_plan.json"
+LEGACY_PREMARKET_PLAN_FILE = BASE_DIR / "data" / "premarket_anchor_plan.json"
 CATALYST_POOL_FILE = BASE_DIR / "data" / "catalyst_watch_pool.json"
 _NEWS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _STOCK_MAP_CACHE: tuple[float, dict[str, tuple[str, str]]] | None = None
@@ -505,7 +507,7 @@ def _parse_market_anchor(full_clean: str, stock_idx: dict[str, tuple[str, str]])
             pioneer = stks[0]
 
     premarket_temp: float | None = None
-    m_tmp = re.search(r"情绪温度[：: ]*(\d+(?:\.\d+)?)\s*度?", full_clean)
+    m_tmp = re.search(r"情绪温度(?:依然是|还是|仍是|维持在|目前为|约为|为|是|[：:\s])*(\d+(?:\.\d+)?)\s*度?", full_clean)
     if m_tmp:
         premarket_temp = float(m_tmp.group(1))
 
@@ -795,14 +797,17 @@ def save_premarket_plan(plan: dict[str, Any], path: Path = PREMARKET_PLAN_FILE) 
 
 
 def load_premarket_plan(path: Path = PREMARKET_PLAN_FILE) -> dict[str, Any]:
-    """读取已保存的盘前锚定计划；若首次使用则自动用预置的 12-28 周一战略初始化."""
-    if path.exists():
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and data.get("sector_anchors"):
-                return data
-        except Exception:
-            pass
+    """读取已保存的盘前锚定计划（优先 state/ 跨设备 Git 同步文件；若仅存在旧 data/ 文件则自动平滑迁移）."""
+    for p_try, is_legacy in [(path, False), (LEGACY_PREMARKET_PLAN_FILE, True)]:
+        if p_try.exists():
+            try:
+                data = json.loads(p_try.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("sector_anchors"):
+                    if is_legacy and path == PREMARKET_PLAN_FILE:
+                        save_premarket_plan(data, path=path)
+                    return data
+            except Exception:
+                pass
     return parse_premarket_strategy(DEFAULT_PREMARKET_TEXT, use_ai=False, save=True)
 
 

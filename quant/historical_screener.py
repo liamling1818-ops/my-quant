@@ -1403,10 +1403,16 @@ def _scan_mode1_v2_pit(
     max_per_tag: int = 3,
     max_per_theme: int = 2,
     max_dragon: int = 6,
+    max_bign_radar: int = 10,
     max_stretch_z: float = 1.5,
 ) -> dict[str, Any]:
-    """严格无未来函数（PIT）：历史任意日期运行「新版模式一 V2（量价三剑客60% + 阴量真套牢/威科夫洗盘 + 同板块≤2只 + 🐉妖股弱转强）」."""
-    from monitor.sector_clock import _calc_bear_overhead_ratio_20, _calc_overhead_ratio_20
+    """严格无未来函数（PIT）：历史任意日期运行「新版模式一 V2.8.5（含双层冰点 + 顶级📈大N拐头〔>=75分〕+ 独立📈大N雷达池 Top 10 + 🐉妖股弱转强）」."""
+    from monitor.sector_clock import (
+        _build_theme_heat_pct_map,
+        _calc_bear_overhead_ratio_20,
+        _calc_overhead_ratio_20,
+        _compute_adaptive_bign_features,
+    )
 
     clock = compute_dynamic_sector_clock(as_of_date=as_of_date)
     if not clock.get("ok"):
@@ -1502,9 +1508,13 @@ def _scan_mode1_v2_pit(
         pre_arr = np.roll(c, 1)
         pre_arr[0] = c[0]
         tr = np.maximum(h - l, np.maximum(np.abs(h - pre_arr), np.abs(l - pre_arr)))
+        tr_pct = tr / np.maximum(pre_arr, 1e-6)
+        atr5_pct = float(np.mean(tr_pct[-5:]))
+        atr20_pct = float(np.mean(tr_pct[-20:]))
         atr14 = float(np.mean(tr[-14:]))
         std20 = float(np.std(c[-20:], ddof=1))
         ret5 = (c_now / float(c[-6]) - 1.0) * 100.0 if n >= 6 else 0.0
+        ret20 = (c_now / float(c[-21]) - 1.0) * 100.0 if n >= 21 else 0.0
         atr_pct14 = atr14 / max(c_now, 1e-6) * 100.0
         z_atr = (c_now - ma20) / max(atr14 * 1.5, 1e-6)
         z_bb = (c_now - ma20) / max(std20, 1e-6)
@@ -1514,8 +1524,25 @@ def _scan_mode1_v2_pit(
         h60 = float(np.max(h[-60:])) if n >= 20 else float(np.max(h))
         l60 = float(np.min(l[-60:])) if n >= 20 else float(np.min(l))
         pos60 = (c_now - l60) / max(h60 - l60, 1e-6) * 100.0
+        h120 = float(np.max(h[-120:])) if n >= 20 else h60
+        l120 = float(np.min(l[-120:])) if n >= 20 else l60
+        pos120 = (c_now - l120) / max(h120 - l120, 1e-6) * 100.0
+        lo5 = float(np.min(l[-5:]))
+        lo20 = float(np.min(l[-20:]))
         h20 = float(np.max(h[-20:]))
         dd20 = (c_now / max(h20, 1e-6) - 1.0) * 100.0
+        left_ice_score = float(
+            0.45 * (-z_bb)
+            + 0.35 * (-(ret5 / 100.0) / max(atr20_pct * np.sqrt(5.0), 0.005))
+            + 0.20 * (-(ret1 / 100.0) / max(atr20_pct, 0.005))
+        )
+        is_vol_bot_raw = bool(
+            pos120 <= 25.0
+            and ret20 <= -10.0
+            and (atr5_pct / max(atr20_pct, 0.005)) <= 0.65
+            and (amt5 / max(amt20, 1e-6)) <= 0.60
+            and lo5 >= lo20 * 1.005
+        )
 
         rets_all = (c / np.maximum(pre_arr, 1e-6) - 1.0) * 100.0
         zt_flags = (c >= np.round(pre_arr * 1.10, 2) - 0.005).astype(int)
@@ -1572,10 +1599,16 @@ def _scan_mode1_v2_pit(
         k_support = (1.0 if (lo_wick[-1] >= 0.35 and c_now >= ma20 * 0.98) else 0.0) + (
             1.0 if (-2.5 <= ret1 <= 2.0 and vr5 <= 0.85) else 0.0
         )
+        is_falling_bar = bool(c_now < o_now and ret1 <= -1.2 and l_now < float(l[-2]))
+        bign_info = _compute_adaptive_bign_features(
+            o=o, h=h, l=l, c=c, amt_yi=amt_yi, rets_all=rets_all, tr=tr, zt_flags=zt_flags,
+            bear_ov20=bear_ov20, pos60=pos60, is_true_fade=is_true_fade,
+            has_dump=has_dump, is_fishing_trap=is_fishing_trap,
+        )
 
         feats.append({
             "symbol": sym, "name": str(g["name"].iloc[-1]), "theme": str(g["theme"].iloc[-1]),
-            "last_close": c_now, "last_open": o_now, "last_low": l_now,
+            "last_close": c_now, "last_open": o_now, "last_low": l_now, "is_falling_bar": is_falling_bar,
             "ret1": round(ret1, 2), "ret5": round(ret5, 2),
             "ma5": round(ma5, 2), "ma10": round(ma10, 2), "ma20": round(ma20, 2), "ma60": round(ma60, 2),
             "ma20_slope": round(ma20_slope, 2), "amt5": round(amt5, 2), "amt20": round(amt20, 2),
@@ -1585,11 +1618,13 @@ def _scan_mode1_v2_pit(
             "zt60": zt60, "zt10": zt10, "zt5": zt5, "prev3_zt": prev3_zt, "atk40": atk40, "atk15": atk15,
             "is_true_fade": is_true_fade, "has_dump": has_dump, "is_fishing_trap": is_fishing_trap,
             "vol_compress": round(vol_compress, 2), "k_support": k_support,
+            "left_ice_score": round(left_ice_score, 2), "is_vol_bot_raw": is_vol_bot_raw,
             "f_vol_shrink": f_vol_shrink, "f_vp_corr": f_vp_corr, "f_signed_amt": f_signed_amt, "f_vsa": f_vsa,
+            **bign_info,
         })
 
     if not feats:
-        return {"ok": True, "clock": clock, "df": pd.DataFrame(), "dragon_df": pd.DataFrame(), "scene_counts": {}}
+        return {"ok": True, "clock": clock, "df": pd.DataFrame(), "bign_radar_df": pd.DataFrame(), "dragon_df": pd.DataFrame(), "scene_counts": {}}
 
     fdf = pd.DataFrame(feats)
     fdf["rk_shrink"] = fdf["f_vol_shrink"].rank(pct=True) * 100.0
@@ -1643,12 +1678,15 @@ def _scan_mode1_v2_pit(
         & (fdf["stretch_z"].between(-0.4, max_stretch_z))
         & (~fdf["has_dump"]) & (~fdf["is_fishing_trap"])
     )
-    is_sharp_ice = (fdf["ret5"] <= -7.5) & (fdf["ret1"].between(-2.5, 2.5)) & (fdf["vr5"] <= 0.85) & (fdf["pos60"] <= 40.0)
-    is_comp_ice = (fdf["pos60"] <= 30.0) & (fdf["vol_compress"] <= 0.70) & (fdf["vr5"] <= 0.80) & (fdf["ret1"].between(-2.0, 2.0))
-    m_stock_ice = (
+    # V2.8.3 双层个股冰点：❄️超级共振冰点(+5分高优) + 💎板块4维冰点(+3热点/+4双冰点) + 🧊低位缩量底(熊市防追高兜底)
+    ice20_cnt = int((fdf["left_ice_score"] >= 2.0).sum())
+    vbot_cnt = int(fdf["is_vol_bot_raw"].sum())
+    is_sharp_ice_res = (fdf["left_ice_score"] >= 2.3) & (ice20_cnt >= 10)
+    is_vbot_ice_res = fdf["is_vol_bot_raw"] & (vbot_cnt >= 15)
+    m_res_ice = (
         (~m_active) & (~m_trend)
-        & (is_sharp_ice | is_comp_ice)
-        & (~fdf["is_true_fade"]) & (~fdf["is_fishing_trap"])
+        & (is_sharp_ice_res | is_vbot_ice_res)
+        & (~fdf["is_true_fade"]) & (~fdf["has_dump"]) & (~fdf["is_fishing_trap"])
         & (fdf["amt20"] >= 1.5)
     )
     m_sector_ice = (
@@ -1658,11 +1696,34 @@ def _scan_mode1_v2_pit(
         & (fdf["dd20"] <= -8.0)
         & (fdf["vr5"] <= 0.90)
         & (fdf["ret1"].between(-3.0, 2.5))
-        & (~fdf["is_true_fade"]) & (~fdf["is_fishing_trap"])
+        & (~fdf["is_true_fade"]) & (~fdf["has_dump"]) & (~fdf["is_fishing_trap"])
         & (fdf["amt20"] >= 1.2)
     )
-    fdf["is_dual_ice"] = m_sector_ice & m_stock_ice
-    fdf["static_score"] = (fdf["static_score"] + np.where(fdf["is_dual_ice"], 4.0, 0.0)).round(1)
+    is_sharp_low = (fdf["ret5"] <= -7.5) & (fdf["ret1"].between(-2.5, 2.5)) & (fdf["vr5"] <= 0.85) & (fdf["pos60"] <= 40.0)
+    is_comp_low = (fdf["pos60"] <= 30.0) & (fdf["vol_compress"] <= 0.70) & (fdf["vr5"] <= 0.80) & (fdf["ret1"].between(-2.0, 2.0))
+    m_low_comp = (
+        (~m_active) & (~m_trend) & (~m_res_ice) & (~m_sector_ice)
+        & (is_sharp_low | is_comp_low)
+        & (~fdf["is_true_fade"]) & (~fdf["has_dump"]) & (~fdf["is_fishing_trap"]) & (~fdf["is_falling_bar"])
+        & (fdf["amt20"] >= 1.5)
+    )
+    fdf["is_dual_ice"] = m_sector_ice & m_res_ice
+    sec_hot_mem = m_sector_ice & ((fdf["zt60"] >= 1) | (fdf["atk40"] >= 1))
+    theme_heat_map = _build_theme_heat_pct_map(clock)
+    fdf["theme_heat_pct"] = fdf["theme"].map(lambda x: theme_heat_map.get(str(x), 50.0))
+    fdf["bign_score"] = (fdf["bign_s_base"] + 0.25 * fdf["theme_heat_pct"]).round(1)
+    m_bign_top = (
+        (~m_active) & (~m_trend) & (~m_sector_ice) & (~m_res_ice) & (~m_low_comp)
+        & fdf["is_bign_turn"]
+        & (fdf["bign_score"] >= 75.0)
+    )
+    fdf["static_score"] = (
+        fdf["static_score"]
+        + np.where(m_res_ice, 5.0, 0.0)
+        + np.where(sec_hot_mem, 3.0, 0.0)
+        + np.where(fdf["is_dual_ice"], 4.0, 0.0)
+        + np.where(m_bign_top, 8.0 + (fdf["bign_score"] - 75.0) * 0.30, 0.0)
+    ).round(1)
     m_dragon = (
         (fdf["prev3_zt"] >= 1)
         & (fdf["last_close"] < fdf["last_open"])
@@ -1673,10 +1734,17 @@ def _scan_mode1_v2_pit(
         & (~fdf["is_true_fade"])
     )
 
-    main_cand = fdf[m_active | m_trend | m_sector_ice | m_stock_ice].copy()
+    main_cand = fdf[m_active | m_trend | m_sector_ice | m_res_ice | m_low_comp | m_bign_top].copy()
     main_cand["类型标签"] = np.select(
-        [m_active[main_cand.index], m_trend[main_cand.index], m_sector_ice[main_cand.index], m_stock_ice[main_cand.index]],
-        ["🔥活跃回踩", "📐多头蓄势", "💎板块冰点", "🧊个股冰点"],
+        [
+            m_bign_top[main_cand.index],
+            m_active[main_cand.index],
+            m_trend[main_cand.index],
+            m_sector_ice[main_cand.index],
+            m_res_ice[main_cand.index],
+            m_low_comp[main_cand.index],
+        ],
+        ["📈大N拐头", "🔥活跃回踩", "📐多头蓄势", "💎板块冰点", "❄️超级共振冰点", "🧊低位缩量底"],
         default="",
     )
     main_cand = main_cand.sort_values("static_score", ascending=False).reset_index(drop=True)
@@ -1692,20 +1760,31 @@ def _scan_mode1_v2_pit(
         cnt_by_tag[tg] = cnt_by_tag.get(tg, 0) + 1
         cnt_by_theme[th_r] = cnt_by_theme.get(th_r, 0) + 1
         px = float(r["last_close"])
-        is_ice_like = tg in ("🧊个股冰点", "💎板块冰点")
+        is_ice_like = tg in ("❄️超级共振冰点", "🧊低位缩量底", "💎板块冰点")
         ma_def = float(r["ma10"]) if not is_ice_like else float(r["ma20"])
         def_px = round(max(px * 0.952, ma_def * 0.985 if (ma_def > 0 and ma_def < px * 0.99) else px * 0.952), 2)
         tp1_px = round(px * 1.07, 2)
-        dual_tag = "💎板块+🧊个股双冰点 · " if r.get("is_dual_ice") else ("💎主线4维板块冰点 · " if tg == "💎板块冰点" else "")
+        dual_tag = "💎板块+❄️共振双冰点 · " if r.get("is_dual_ice") else (
+            "❄️全市场批量共振冰点(+5) · " if tg == "❄️超级共振冰点" else (
+                "💎主线4维板块冰点 · " if tg == "💎板块冰点" else ""
+            )
+        )
         wash_tag = "🌀威科夫洗盘 · " if r["is_wyckoff_washout"] else ""
         gene_txt = (
             f"60日{int(r['zt60'])}板/攻{int(r['atk40'])}次" if (r["zt60"] > 0 or r["atk40"] > 0)
             else f"阴套{r['bear_ov20']:.0f}%/波幅{r['vol_compress']:.2f}"
         )
-        if r.get("is_dual_ice"):
+        if tg == "📈大N拐头":
+            gene_txt = f"📈大N({r.get('bign_score', 0):.0f}分·吞{r.get('bign_engulf', 0):.1f}x) · {gene_txt}"
+        elif r.get("is_dual_ice"):
             gene_txt = f"💎双冰点 · {gene_txt}"
         elif r["is_wyckoff_washout"]:
             gene_txt = f"🌀洗盘 · {gene_txt}"
+        bign_prefix = (
+            f"📈自适应大N拐头({r.get('bign_score', 0):.1f}分：前{int(r.get('bign_days_surge', 0))}日起爆→缩峰{r.get('bign_dry', 0)*100:.0f}%/抬底+{r.get('bign_hl_atr', 0):.2f}ATR/吞{r.get('bign_engulf', 0):.1f}x/热板{r.get('theme_heat_pct', 50):.0f}%) · "
+            if tg == "📈大N拐头"
+            else ""
+        )
         keep_rows.append({
             "选股分层": tg,
             "优序分": float(r["static_score"]),
@@ -1719,9 +1798,9 @@ def _scan_mode1_v2_pit(
             "拉伸Z": float(r["stretch_z"]),
             "建议防守位": def_px,
             "第一止盈位": tp1_px,
-            "形态风险": "💎双冰点共振" if r.get("is_dual_ice") else ("✅威科夫洗盘" if r["is_wyckoff_washout"] else "✅形态健康"),
+            "形态风险": "📈大N首阳确认" if tg == "📈大N拐头" else ("💎双冰点共振" if r.get("is_dual_ice") else ("✅威科夫洗盘" if r["is_wyckoff_washout"] else "✅形态健康")),
             "选股理由": (
-                f"{dual_tag}{wash_tag}底分{r['static_score']:.0f}(量价{r['dim_vp']:.0f}+形态{r['dim_shape']:.0f}+筹码{r['dim_chip']:.0f}) · "
+                f"{bign_prefix}{dual_tag}{wash_tag}底分{r['static_score']:.0f}(量价{r['dim_vp']:.0f}+形态{r['dim_shape']:.0f}+筹码{r['dim_chip']:.0f}) · "
                 f"阴量真套牢{r['bear_ov20']:.0f}%/缩峰{r['dryup_ratio']*100:.0f}%/Z={r['stretch_z']:+.2f}/位{r['pos60']:.0f}%"
             ),
         })
@@ -1729,6 +1808,39 @@ def _scan_mode1_v2_pit(
             break
 
     out_df = pd.DataFrame(keep_rows)
+    # 独立 📈 自适应大 N 拐头雷达池（覆盖 BigN_Score >= 60，Top max_bign_radar，每板块最多 3 只）
+    bign_pool = fdf[fdf["is_bign_turn"] & (fdf["bign_score"] >= 60.0)].sort_values("bign_score", ascending=False)
+    bign_rows: list[dict[str, Any]] = []
+    bign_th_cnt: dict[str, int] = {}
+    for br in bign_pool.to_dict(orient="records"):
+        bth = str(br["theme"])
+        if bign_th_cnt.get(bth, 0) >= 3:
+            continue
+        bign_th_cnt[bth] = bign_th_cnt.get(bth, 0) + 1
+        bpx = float(br["last_close"])
+        b_def = round(max(float(br["last_open"]) * 0.985, bpx * 0.945), 2)
+        bign_rows.append({
+            "选股分层": "🏆主榜顶级(≥75)" if float(br["bign_score"]) >= 75.0 else "📡雷达观察(60~74)",
+            "大N评分": float(br["bign_score"]),
+            "symbol": br["symbol"],
+            "name": br["name"],
+            "主线板块": bth,
+            "板块热度": f"{float(br['theme_heat_pct']):.0f}%",
+            "首阳拐头": f"{float(br['ret1']):+.2f}%(吞{float(br['bign_engulf']):.1f}x)",
+            "抬底/缩峰": f"+{float(br['bign_hl_atr']):.2f}ATR / 缩{float(br['bign_dry'])*100:.0f}%",
+            "T日收盘": round(bpx, 2),
+            "建议防守位": b_def,
+            "第一止盈位": round(bpx * 1.08, 2),
+            "选股理由": (
+                f"前{int(br['bign_days_surge'])}日起爆→缩峰{float(br['bign_dry'])*100:.0f}%/抬底+{float(br['bign_hl_atr']):.2f}ATR"
+                f"→拐头阳{float(br['ret1']):+.1f}%(ATR={float(br['bign_ret_atr']):.2f}x/Z={float(br['bign_ret_z']):.2f}x/吞{float(br['bign_engulf']):.1f}x)"
+                f"·热板{float(br['theme_heat_pct']):.0f}%"
+            ),
+        })
+        if len(bign_rows) >= max_bign_radar:
+            break
+    bign_radar_df = pd.DataFrame(bign_rows)
+
     dragon_sel = fdf[m_dragon].sort_values(["prev3_zt", "amt20", "static_score"], ascending=[False, False, False]).head(max_dragon)
     dragon_rows = []
     for r in dragon_sel.to_dict(orient="records"):
@@ -1753,6 +1865,7 @@ def _scan_mode1_v2_pit(
         "ok": True,
         "clock": clock,
         "df": out_df,
+        "bign_radar_df": bign_radar_df,
         "dragon_df": dragon_df,
         "scene_counts": cnt_by_tag,
         "hot_s2_themes": [],
@@ -1811,6 +1924,18 @@ def run_historical_time_machine(
             cost_pct=cost_pct,
         )
 
+    bign_eval_df = pd.DataFrame()
+    bign_perf: dict[str, Any] = {}
+    raw_bign: pd.DataFrame = res.get("bign_radar_df", pd.DataFrame())
+    if raw_bign is not None and not raw_bign.empty:
+        # 大 N 拐头为右侧首阳确认信号，按次日(T+1)开盘承接介入验证后续 T+1~T+5 收益
+        bign_eval_df, bign_perf = _evaluate_forward_performance(
+            raw_bign,
+            as_of_date=resolved_dt,
+            buy_mode="t1_open",
+            cost_pct=cost_pct,
+        )
+
     return {
         "ok": True,
         "requested_date": str(as_of_date)[:10],
@@ -1824,6 +1949,8 @@ def run_historical_time_machine(
         "hot_s2_themes": res.get("hot_s2_themes") or [],
         "df": eval_df,
         "perf": perf_summary,
+        "bign_radar_df": bign_eval_df,
+        "bign_perf": bign_perf,
         "dragon_df": dragon_eval_df,
         "dragon_perf": dragon_perf,
     }

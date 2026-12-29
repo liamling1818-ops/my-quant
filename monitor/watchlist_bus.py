@@ -41,6 +41,8 @@ from data_provider.tdx_aidata_fetcher import TdxAiDataFetcher
 # 5 分钟内同标的同类型告警防重复推送
 _ALERT_COOLDOWN: dict[tuple[str, str], float] = {}
 _ALERT_COOLDOWN_SEC = 300.0
+# 盯盘队列跨设备 Git 同步镜像（纯文本 JSON，不含密钥/私有数据库，git pull 后自动恢复本机 SQLite）
+WATCH_QUEUE_SYNC_FILE = BASE_DIR / "state" / "watch_radar_queue.json"
 
 # 本地数据湖行业映射缓存（东财行业分类，与涨停池 hybk 同源）
 _INDUSTRY_CACHE: dict[str, dict[str, str]] = {}
@@ -130,6 +132,99 @@ def init_watch_bus_tables() -> None:
         for col, ddl in migrations:
             if col not in cols:
                 con.execute(f"ALTER TABLE live_watch_queue ADD COLUMN {col} {ddl}")
+        con.execute(
+            """
+            CREATE TABLE IF NOT EXISTS watch_sync_meta (
+                k TEXT PRIMARY KEY,
+                v TEXT NOT NULL DEFAULT ''
+            );
+            """
+        )
+        _maybe_import_watch_queue_snapshot(con)
+
+
+def _export_watch_queue_snapshot(con: sqlite3.Connection) -> None:
+    """将 SQLite live_watch_queue 镜像导出到 state/watch_radar_queue.json，支持跨设备 Git 同步."""
+    try:
+        rows = con.execute(
+            """
+            SELECT symbol, name, source_strategy, buy_price, defense_price, target_price,
+                   risk_summary, position_status, cost_price, watch_mode,
+                   reverse_t_sell_price, reverse_t_date, ai_action, ai_reason, ai_updated_at, added_at
+            FROM live_watch_queue
+            ORDER BY added_at DESC, symbol ASC
+            """
+        ).fetchall()
+        now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
+        payload = {
+            "updated_at": now_iso,
+            "items": [dict(r) for r in rows],
+        }
+        WATCH_QUEUE_SYNC_FILE.parent.mkdir(parents=True, exist_ok=True)
+        WATCH_QUEUE_SYNC_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        con.execute(
+            "INSERT INTO watch_sync_meta(k, v) VALUES ('last_sync_updated_at', ?) "
+            "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+            (now_iso,),
+        )
+    except Exception:
+        pass
+
+
+def _maybe_import_watch_queue_snapshot(con: sqlite3.Connection) -> None:
+    """换设备首次启动或 git pull 拉取到更新的 state/watch_radar_queue.json 时，自动同步恢复至本机 SQLite."""
+    if not WATCH_QUEUE_SYNC_FILE.exists():
+        return
+    try:
+        data = json.loads(WATCH_QUEUE_SYNC_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+            return
+        file_ts = str(data.get("updated_at") or "").strip()
+        meta_row = con.execute("SELECT v FROM watch_sync_meta WHERE k = 'last_sync_updated_at'").fetchone()
+        last_ts = str(meta_row["v"]) if meta_row else ""
+        local_cnt = int(con.execute("SELECT COUNT(*) AS c FROM live_watch_queue").fetchone()["c"])
+        should_sync = (local_cnt == 0 and len(data["items"]) > 0) or (bool(file_ts) and file_ts > last_ts)
+        if not should_sync:
+            return
+        con.execute("DELETE FROM live_watch_queue")
+        for it in data["items"]:
+            sym = str(it.get("symbol") or "").strip().upper()
+            if not sym:
+                continue
+            con.execute(
+                """
+                INSERT INTO live_watch_queue (
+                    symbol, name, source_strategy, buy_price, defense_price, target_price,
+                    risk_summary, position_status, cost_price, watch_mode,
+                    reverse_t_sell_price, reverse_t_date, ai_action, ai_reason, ai_updated_at, added_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    sym,
+                    str(it.get("name") or sym),
+                    str(it.get("source_strategy") or "策略选股"),
+                    float(it.get("buy_price", 0) or 0),
+                    float(it.get("defense_price", 0) or 0),
+                    float(it.get("target_price", 0) or 0),
+                    str(it.get("risk_summary") or ""),
+                    str(it.get("position_status") or "空仓观察"),
+                    float(it.get("cost_price", 0) or 0),
+                    str(it.get("watch_mode") or "盘中实时盯盘"),
+                    float(it.get("reverse_t_sell_price", 0) or 0),
+                    str(it.get("reverse_t_date") or ""),
+                    str(it.get("ai_action") or "WAIT"),
+                    str(it.get("ai_reason") or ""),
+                    str(it.get("ai_updated_at") or ""),
+                    str(it.get("added_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+                ),
+            )
+        con.execute(
+            "INSERT INTO watch_sync_meta(k, v) VALUES ('last_sync_updated_at', ?) "
+            "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+            (file_ts or datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f"),),
+        )
+    except Exception:
+        pass
 
 
 def _send_windows_notification(title: str, message: str) -> bool:
@@ -244,6 +339,7 @@ def push_to_watch_radar(items: list[dict[str, Any]]) -> int:
                 ),
             )
             cnt += 1
+        _export_watch_queue_snapshot(con)
     return cnt
 
 
@@ -284,6 +380,7 @@ def update_watch_prices(
                 "UPDATE live_watch_queue SET buy_price = ?, defense_price = ?, target_price = ? WHERE symbol = ?",
                 (float(buy_price), float(defense_price), float(target_price), symbol.strip().upper()),
             )
+        _export_watch_queue_snapshot(con)
 
 
 def record_reverse_t_sell(symbol: str, sell_price: float) -> None:
@@ -295,18 +392,177 @@ def record_reverse_t_sell(symbol: str, sell_price: float) -> None:
             "UPDATE live_watch_queue SET reverse_t_sell_price = ?, reverse_t_date = ? WHERE symbol = ?",
             (round(float(sell_price), 2), today_str, symbol.strip().upper()),
         )
+        _export_watch_queue_snapshot(con)
 
 
 def remove_from_watch_radar(symbol: str) -> None:
     init_watch_bus_tables()
     with _conn() as con:
         con.execute("DELETE FROM live_watch_queue WHERE symbol = ?", (symbol.strip().upper(),))
+        _export_watch_queue_snapshot(con)
+
+
+def remove_many_from_watch_radar(symbols: list[str]) -> int:
+    """批量或单个移出盯盘队列."""
+    init_watch_bus_tables()
+    norm = [str(s).strip().upper() for s in (symbols or []) if str(s).strip()]
+    if not norm:
+        return 0
+    with _conn() as con:
+        qmarks = ",".join("?" for _ in norm)
+        cur = con.execute(f"DELETE FROM live_watch_queue WHERE symbol IN ({qmarks})", norm)
+        _export_watch_queue_snapshot(con)
+        return int(cur.rowcount or 0)
+
+
+def toggle_watch_ambush_flag(symbols: list[str], enable: bool = True) -> int:
+    """一键将盯盘队列中的指定标的设为/取消「⭐笃定埋伏(免板块考核)」."""
+    init_watch_bus_tables()
+    norm = [str(s).strip().upper() for s in (symbols or []) if str(s).strip()]
+    if not norm:
+        return 0
+    cnt = 0
+    with _conn() as con:
+        for sym in norm:
+            row = con.execute("SELECT source_strategy FROM live_watch_queue WHERE symbol = ?", (sym,)).fetchone()
+            if not row:
+                continue
+            cur_s = str(row["source_strategy"] or "手工自选")
+            clean_s = re.sub(r"⭐笃定埋伏\(免板块考核\)\s*\|\s*", "", cur_s).replace("⭐笃定埋伏(免板块考核)", "").strip() or "手工自选"
+            new_s = f"⭐笃定埋伏(免板块考核) | {clean_s}" if enable else clean_s
+            con.execute("UPDATE live_watch_queue SET source_strategy = ? WHERE symbol = ?", (new_s, sym))
+            cnt += 1
+        _export_watch_queue_snapshot(con)
+    return cnt
+
+
+_CATALOG_CACHE: list[dict[str, str]] | None = None
+
+
+def load_a_share_search_catalog() -> list[dict[str, str]]:
+    """从本地 CNEquity 数据湖一次性加载全 A 股代码/简称/行业目录（供搜索下拉框秒级检索）."""
+    global _CATALOG_CACHE
+    if _CATALOG_CACHE is not None:
+        return _CATALOG_CACHE
+    lake = BASE_DIR / "data" / "cnequity-all"
+    if not lake.exists():
+        return []
+    inst_glob = (lake / "staging/instruments/**/*.parquet").as_posix()
+    ind_glob = (lake / "staging/industry_members/**/*.parquet").as_posix()
+    con = duckdb.connect()
+    try:
+        df = con.execute(
+            f"""
+            WITH inst AS (
+                SELECT symbol, MAX(name) AS name
+                FROM read_parquet('{inst_glob}', hive_partitioning=true)
+                WHERE symbol IS NOT NULL AND name IS NOT NULL
+                GROUP BY symbol
+            ),
+            ind AS (
+                SELECT symbol,
+                       arg_max(l1_name, as_of_date) AS l1,
+                       arg_max(l2_name, as_of_date) AS l2
+                FROM read_parquet('{ind_glob}', hive_partitioning=true)
+                GROUP BY symbol
+            )
+            SELECT i.symbol, i.name,
+                   COALESCE(NULLIF(d.l2, ''), COALESCE(d.l1, '未分类')) AS industry
+            FROM inst i
+            LEFT JOIN ind d ON i.symbol = d.symbol
+            ORDER BY i.symbol
+            """
+        ).df()
+        out = []
+        for r in df.to_dict(orient="records"):
+            sym = str(r["symbol"]).strip().upper()
+            nm = str(r["name"]).strip()
+            ind = str(r.get("industry") or "未分类").strip()
+            if sym and nm:
+                out.append({
+                    "symbol": sym,
+                    "name": nm,
+                    "industry": ind,
+                    "label": f"{sym} · {nm} ({ind})",
+                })
+        _CATALOG_CACHE = out
+        return out
+    except Exception:
+        return []
+
+
+def autofill_watch_stock_info(symbol: str, quote_source: str = "tencent") -> dict[str, Any]:
+    """根据代码自动载入实时现价、均价、所属板块、均线技术锚点与智能预填买点/防守位/第一止盈位."""
+    sym = str(symbol or "").strip().upper()
+    if not sym:
+        return {"ok": False, "error": "股票代码不能为空"}
+    if "." not in sym and len(sym) == 6:
+        sym = f"{sym}.SH" if sym.startswith(("6", "5")) else f"{sym}.SZ"
+
+    # 1. 名称与行业
+    cat_map = {x["symbol"]: x for x in load_a_share_search_catalog()}
+    meta = cat_map.get(sym) or {}
+    name = str(meta.get("name") or sym)
+    ind_map = load_stock_industries([sym])
+    ind_info = ind_map.get(sym) or {}
+    industry = str(ind_info.get("l2") or ind_info.get("l1") or meta.get("industry") or "未分类")
+
+    # 2. 本地技术锚点（MA5/MA10/MA20/MA60/最新日线收盘）
+    tech_map = load_local_tech_anchors([sym])
+    tech = tech_map.get(sym) or {}
+    ma5 = float(tech.get("ma5") or 0.0)
+    ma10 = float(tech.get("ma10") or 0.0)
+    ma20 = float(tech.get("ma20") or 0.0)
+    ma60 = float(tech.get("ma60") or 0.0)
+    lake_close = float(tech.get("last_close") or 0.0)
+
+    # 3. 实时盘口（0 积分腾讯优先，闭市回退本地最新日线）
+    snaps: dict[str, Any] = {}
+    try:
+        if quote_source == "tdx":
+            snaps = TdxAiDataFetcher().get_realtime_snapshots([sym])
+        else:
+            snaps = fetch_tencent_realtime_snapshots([sym])
+    except Exception:
+        snaps = {}
+    sp = snaps.get(sym) or {}
+    now_p = float(sp.get("Now") or 0.0) or lake_close
+    pre_c = float(sp.get("LastClose") or 0.0) or lake_close
+    avg_p = float(sp.get("Average") or 0.0) or now_p
+    pct = round((now_p / pre_c - 1.0) * 100.0, 2) if (now_p > 0 and pre_c > 0) else 0.0
+    cap_yi = round(float(sp.get("TotalCapYi") or 0.0), 1)
+
+    # 4. 智能预填默认锚点（买点=分时均价/现价，防守=MA10或MA20或-4.8%护栏，第一止盈=+7%）
+    buy_px = round(avg_p if avg_p > 0 else now_p, 2)
+    ref_ma = ma10 if (ma10 > 0 and ma10 < now_p * 0.995) else (ma20 if (ma20 > 0 and ma20 < now_p * 0.995) else 0.0)
+    def_px = round(max(now_p * 0.952, ref_ma * 0.985) if ref_ma > 0 else now_p * 0.952, 2) if now_p > 0 else 0.0
+    tp_px = round(now_p * 1.07, 2) if now_p > 0 else 0.0
+
+    return {
+        "ok": True,
+        "symbol": sym,
+        "name": name,
+        "industry": industry,
+        "now_price": round(now_p, 2),
+        "pre_close": round(pre_c, 2),
+        "avg_price": round(avg_p, 2),
+        "pct": pct,
+        "total_cap_yi": cap_yi,
+        "ma5": round(ma5, 2),
+        "ma10": round(ma10, 2),
+        "ma20": round(ma20, 2),
+        "ma60": round(ma60, 2),
+        "buy_price": buy_px,
+        "defense_price": def_px,
+        "target_price": tp_px,
+    }
 
 
 def clear_watch_radar() -> None:
     init_watch_bus_tables()
     with _conn() as con:
         con.execute("DELETE FROM live_watch_queue")
+        _export_watch_queue_snapshot(con)
 
 
 def load_stock_industries(symbols: list[str]) -> dict[str, dict[str, str]]:
@@ -767,9 +1023,13 @@ def list_watch_radar_live(
                     _ALERT_COOLDOWN[ckey] = now_ts
                     _send_desktop_notification(f"my_quant 动态盯盘提醒 · {name}", alert_text)
 
+        src_strat = str(row.get("source_strategy") or "手工添加")
+        is_ambush_lock = ("笃定埋伏" in src_strat) or ("免板块" in src_strat)
         live_cols.append({
             "代码": sym,
             "名称": name,
+            "来源策略": src_strat,
+            "埋伏特权": "⭐笃定埋伏·免板块考核" if is_ambush_lock else "📡常规(参考板块)",
             "持仓状态": pos_status,
             "决策模式": watch_mode,
             "参考成本": round(cost_p, 2) if cost_p > 0 else 0.0,
@@ -851,7 +1111,7 @@ def run_ai_dynamic_watch_cycle(
     mkt_ctx_clean = {k: v for k, v in mkt_ctx.items() if not k.startswith("_")}
     stocks_packet = live_df[
         [
-            "代码", "名称", "持仓状态", "决策模式", "参考成本", "浮盈(%)", "所属板块", "板块涨停锚定",
+            "代码", "名称", "来源策略", "埋伏特权", "持仓状态", "决策模式", "参考成本", "浮盈(%)", "所属板块", "板块涨停锚定",
             "现价", "涨跌(%)", "相对大盘RS(%)", "分时均价", "相对均价(%)", "日内分时形态", "近12分钟分时轨迹", "均线与压力支撑",
             "日内高/低", "外盘(%)", "成交额(亿)",
             "AI动态买点", "AI动态防守", "AI动态止盈", "盘口触发",
@@ -889,7 +1149,10 @@ def run_ai_dynamic_watch_cycle(
         "   - 当【空仓观察】标的跌入 `AI动态买点` 附近（如盘口触发显示 `进入买区·待AI分时二次确认` 或 `买区下杀中`）时，绝不能因为“价格到了”就给 BUY！\n"
         "   - 必须仔细审查其【近12分钟分时轨迹】、【日内分时形态(近5m/近15m涨跌与距低点反弹)】和【相对均价(%)】：\n"
         "     * 若分时仍在单边向下创新低、放量急跌、反弹无力或贴近防守位摇摇欲坠 → **必须输出 `WAIT`**，在 reason 中明确警示「分时下杀未止跌，谨防破位，暂不买入」，必要时下调 `buy_price`。\n"
-        "     * **只有**分时轨迹出现明确【止跌走平 / 二次探底不破前低 / 缩量企稳拐头向上 / 站回均价】且距防守位有安全缓冲时，才允许输出 `BUY` 或 `DIP_BUY` 二次确认买点！\n\n"
+        "     * **只有**分时轨迹出现明确【止跌走平 / 二次探底不破前低 / 缩量企稳拐头向上 / 站回均价】且距防守位有安全缓冲时，才允许输出 `BUY` 或 `DIP_BUY` 二次确认买点！\n"
+        "8. **尊重【⭐笃定埋伏·免板块考核】特权标的**：\n"
+        "   - 若某只标的 `埋伏特权` 为 `⭐笃定埋伏·免板块考核`（或 `来源策略` 含 `笃定埋伏`），代表用户高度笃定其自身独立逻辑，**禁止因所属板块当天偏弱或无涨停而否定其买点或劝退**！\n"
+        "   - 只要个股自身价格落入买区且分时止跌承接（未单边急跌接飞刀），直接按个股自身买点触发 `BUY/DIP_BUY`，买进后严格按阶梯防守与止盈纪律持有！\n\n"
         "你必须**只输出一个合法 JSON 对象**（不要输出多余解释），格式严格如下：\n"
         "{\n"
         '  "market_summary": "一句话概括当前大盘、主线涨停板块梯队与炸板格局（引用真实数据）",\n'
@@ -982,6 +1245,7 @@ def run_ai_dynamic_watch_cycle(
                     if now_ts - _ALERT_COOLDOWN.get(ckey, 0.0) >= _ALERT_COOLDOWN_SEC:
                         _ALERT_COOLDOWN[ckey] = now_ts
                         _send_desktop_notification(f"AI 动态盯盘信号 · {old['名称']}", f"{ACTION_BADGE[act]}：{reason}")
+        _export_watch_queue_snapshot(con)
 
     audit = verify_numeric_fidelity(raw_reply, packet)
     return {

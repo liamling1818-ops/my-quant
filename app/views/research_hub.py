@@ -445,6 +445,24 @@ def _render_time_machine_tab() -> None:
             post_days=int(post_d),
         )
 
+    # 5.5 独立子表：📈 自适应大 N 拐头雷达池开卷验证（按 T+1 开盘承接介入验证后续表现）
+    bn_tm: pd.DataFrame = tm_res.get("bign_radar_df", pd.DataFrame())
+    if tm_res.get("mode") == "mode1_v2" and bn_tm is not None and not bn_tm.empty:
+        st.divider()
+        bperf = tm_res.get("bign_perf") or {}
+        st.markdown(
+            f"#### 📈 独立雷达池：自适应大 N 拐头开卷验证（按 T+1 开盘介入 · T+5 胜率 `{_fmt_pct(bperf.get('t5_wr'), False)}` · 均益 `{_fmt_pct(bperf.get('t5_avg'))}`）"
+        )
+        st.caption("💡 全 ATR×CloseVol 真起爆阳 + 抬底缩量洗盘 + 实体反包拐头（`≥75分` 同步入主榜，此处展示 Top 10 完整雷达）。")
+        bn_cols = [
+            c for c in [
+                "选股分层", "大N评分", "symbol", "name", "主线板块", "板块热度", "首阳拐头", "抬底/缩峰",
+                "T日收盘", "T+1开盘(%)", "T+2净收益(%)", "T+5净收益(%)", "5日最大涨幅(%)", "选股理由",
+            ]
+            if c in bn_tm.columns
+        ]
+        st.dataframe(bn_tm[bn_cols], width="stretch", hide_index=True, height=min(360, 48 + 38 * len(bn_tm)))
+
     # 6. 独立子表：🐉 妖股弱转强（严格按 T+1 开盘价买入开卷验证）
     ddf_tm: pd.DataFrame = tm_res.get("dragon_df", pd.DataFrame())
     if tm_res.get("mode") == "mode1_v2" and ddf_tm is not None and not ddf_tm.empty:

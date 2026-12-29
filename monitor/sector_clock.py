@@ -2462,18 +2462,242 @@ def run_three_scenarios_scanner(
     }
 
 
+def _build_theme_heat_pct_map(clock: dict[str, Any]) -> dict[str, float]:
+    """根据当日 16 大主线 10 日涨停密度做截面百分位排名（0~100），牛熊自动换档，零硬编码涨停个数."""
+    clk_df: pd.DataFrame = clock.get("clock_df", pd.DataFrame())
+    if clk_df is None or clk_df.empty or "主线板块" not in clk_df.columns:
+        return {}
+    col = "_zt_density_10d" if "_zt_density_10d" in clk_df.columns else ("涨停密度(%)" if "涨停密度(%)" in clk_df.columns else None)
+    if col is None:
+        return {}
+    s = pd.to_numeric(clk_df[col], errors="coerce").fillna(0.0)
+    pct = s.rank(pct=True) * 100.0
+    return {str(th): round(float(v), 1) for th, v in zip(clk_df["主线板块"].tolist(), pct.tolist())}
+
+
+def _compute_adaptive_bign_features(
+    o: np.ndarray,
+    h: np.ndarray,
+    l: np.ndarray,
+    c: np.ndarray,
+    amt_yi: np.ndarray,
+    rets_all: np.ndarray,
+    tr: np.ndarray,
+    zt_flags: np.ndarray,
+    bear_ov20: float,
+    pos60: float,
+    is_true_fade: bool,
+    has_dump: bool,
+    is_fishing_trap: bool,
+) -> dict[str, Any]:
+    """全自适应双尺度（ATR20 × CloseVol）真起爆阳线「抬底大N拐头」单股严格 PIT 计算（0 绝对涨跌幅硬编码）."""
+    n = len(c)
+    empty = {
+        "is_bign_turn": False,
+        "bign_days_surge": 99,
+        "bign_hl_atr": 0.0,
+        "bign_dd_atr": 0.0,
+        "bign_dry": 1.0,
+        "bign_ret_atr": 0.0,
+        "bign_ret_z": 0.0,
+        "bign_engulf": 0.0,
+        "bign_s_base": 0.0,
+    }
+    if n < 25 or is_true_fade or has_dump or is_fishing_trap or pos60 > 75.0:
+        return empty
+    c_now, o_now = float(c[-1]), float(o[-1])
+    if c_now <= o_now:
+        return empty
+    pre_c = float(c[-2])
+    if pre_c <= 0:
+        return empty
+
+    atr20 = max(float(np.mean(tr[-20:])), 1e-4)
+    atr20_pct = max(atr20 / pre_c * 100.0, 1.0)
+    close_vol20 = max(float(np.median(np.abs(rets_all[-20:]))), 1.0)
+    ret1 = float(rets_all[-1])
+    ret_atr = ret1 / atr20_pct
+    ret_z = ret1 / close_vol20
+
+    # 灵魂铁律：近 2~10 日必须有「主力真·放量起爆阳线」（ATR 或收盘波动异常放量上攻 / 涨停）
+    days_since_surge = 99
+    surge_hi = 0.0
+    surge_amt = 0.0
+    for k in range(n - 3, max(4, n - 11), -1):
+        if c[k] <= o[k] or c[k - 1] <= 0:
+            continue
+        atr_k = max(float(np.mean(tr[max(0, k - 19):k + 1])), 1e-4)
+        atr_pct_k = max(atr_k / float(c[k - 1]) * 100.0, 1.0)
+        cvol_k = max(float(np.median(np.abs(rets_all[max(0, k - 19):k + 1]))), 1.0)
+        rk = float(rets_all[k])
+        vr5_k = float(amt_yi[k] / max(float(np.mean(amt_yi[max(0, k - 5):k])), 1e-6))
+        is_zt_k = int(zt_flags[k]) == 1
+        if ((rk / atr_pct_k >= 1.35) or (rk / cvol_k >= 1.85) or is_zt_k) and (vr5_k >= 1.20 or is_zt_k):
+            days_since_surge = (n - 1) - k
+            surge_hi = float(h[k])
+            surge_amt = float(amt_yi[k])
+            break
+
+    if not (2 <= days_since_surge <= 10) or surge_hi <= 0 or surge_amt <= 0:
+        return empty
+
+    lo_pull4 = float(np.min(l[-4:]))
+    prior_end = max(1, n - 6)
+    prior_start = max(0, prior_end - 20)
+    lo_prior20 = float(np.min(l[prior_start:prior_end]))
+    hl_atr = (lo_pull4 - lo_prior20) / atr20
+    dd_atr = (surge_hi - pre_c) / atr20
+    prev_dry = float(amt_yi[-2] / max(surge_amt, 1e-6))
+    neg_cnt3 = int(sum(1 for j in (-2, -3, -4) if rets_all[j] < 0))
+
+    prev_body_top = max(float(o[-2]), pre_c)
+    prev_body_bot = min(float(o[-2]), pre_c)
+    engulf_ratio = (c_now - prev_body_bot) / max(prev_body_top - prev_body_bot, atr20 * 0.25)
+
+    # 两条自然自适应拐头路径：常规 ATR 强阳 OR 极致缩量后的强实体吞没反包（零遗漏高波妖股）
+    turn_ok = (0.85 <= ret_atr <= 2.30 and engulf_ratio >= 0.90) or (
+        1.20 <= ret_z <= 4.0 and engulf_ratio >= 1.50 and prev_dry <= 0.50
+    )
+    is_bign = bool(
+        hl_atr > 0.0
+        and (0.70 <= dd_atr <= 4.50)
+        and prev_dry <= 0.75
+        and neg_cnt3 >= 2
+        and turn_ok
+        and float(amt_yi[-1]) >= float(amt_yi[-2]) * 1.05
+    )
+
+    s_hl = float(np.clip(hl_atr / 1.5, 0.0, 1.0)) * 100.0
+    s_dry = (
+        float(np.clip((0.85 - prev_dry) / 0.55, 0.0, 1.0)) * 65.0
+        + float(np.clip((45.0 - bear_ov20) / 45.0, 0.0, 1.0)) * 35.0
+    )
+    turn_str = max(
+        float(np.clip((ret_atr - 0.55) / 1.15, 0.0, 1.0)),
+        float(np.clip((ret_z - 1.0) / 1.8, 0.0, 1.0)),
+    )
+    s_turn = turn_str * 55.0 + float(np.clip(engulf_ratio / 1.4, 0.0, 1.0)) * 45.0
+    # 前三维度贡献 75%，剩余 25% 由外层叠加当日牛熊自适应主线热度分位 theme_heat_pct
+    s_base = round(0.25 * s_hl + 0.25 * s_dry + 0.25 * s_turn, 2)
+
+    return {
+        "is_bign_turn": is_bign,
+        "bign_days_surge": int(days_since_surge),
+        "bign_hl_atr": round(hl_atr, 2),
+        "bign_dd_atr": round(dd_atr, 2),
+        "bign_dry": round(prev_dry, 2),
+        "bign_ret_atr": round(ret_atr, 2),
+        "bign_ret_z": round(ret_z, 2),
+        "bign_engulf": round(engulf_ratio, 2),
+        "bign_s_base": s_base,
+    }
+
+
+def _format_theme_temp_badge(
+    theme: str,
+    live_theme_stats: dict[str, dict[str, float]],
+    live_resonating_themes: set[str],
+    live_weak_themes: set[str],
+    has_live_stats: bool,
+) -> str:
+    """统一板块实时体温标识（强共振正向加分，偏弱严守 0 扣分、只给清晰标识）."""
+    if not has_live_stats:
+        return "📋 待开盘探测"
+    st = live_theme_stats.get(theme)
+    if not st:
+        return "⚪ 板块中性"
+    avg_p = float(st.get("avg_pct", 0.0))
+    zt_n = int(st.get("zt_cnt", 0))
+    zt_s = f"/板{zt_n}" if zt_n > 0 else ""
+    if theme in live_resonating_themes:
+        return f"🔥 板块强共振({avg_p:+.1f}%{zt_s})"
+    if theme in live_weak_themes:
+        return f"❄️ 板块偏弱·暂非买点({avg_p:+.1f}%)"
+    return f"⚪ 板块中性({avg_p:+.1f}%{zt_s})"
+
+
+def _compute_live_theme_temperature(
+    snaps: dict[str, dict[str, Any]],
+    probe_syms: list[str],
+    sym2theme: dict[str, str],
+) -> tuple[set[str], set[str], dict[str, dict[str, float]]]:
+    """统一测算 16 大主线实时体温：返回 (强共振板块集合, 偏弱板块集合, 各板块统计)."""
+    live_resonating_themes: set[str] = set()
+    live_weak_themes: set[str] = set()
+    live_theme_stats: dict[str, dict[str, float]] = {}
+    if not snaps or not probe_syms:
+        return live_resonating_themes, live_weak_themes, live_theme_stats
+
+    zt_by_theme: dict[str, int] = {}
+    try:
+        _pools_m1 = fetch_shortline_pools()
+        for _it in (_pools_m1.get("zt_items") or _pools_m1.get("zt_list") or []):
+            _c6 = str(_it.get("c") or _it.get("code") or "").strip()[:6]
+            if not _c6:
+                continue
+            _sfull = f"{_c6}.SH" if _c6.startswith(("6", "9")) else f"{_c6}.SZ"
+            _tname = sym2theme.get(_sfull)
+            if _tname:
+                zt_by_theme[_tname] = zt_by_theme.get(_tname, 0) + 1
+    except Exception:
+        pass
+
+    by_th_pcts: dict[str, list[float]] = {}
+    by_th_rebs: dict[str, list[float]] = {}
+    for _psym in set(probe_syms):
+        _th = sym2theme.get(_psym)
+        _sp = snaps.get(_psym)
+        if not _th or not _sp:
+            continue
+        _np = float(_sp.get("Now", 0) or 0)
+        _pc = float(_sp.get("LastClose", 0) or 0)
+        _lo = float(_sp.get("Min", 0) or _np)
+        if _np > 0 and _pc > 0:
+            by_th_pcts.setdefault(_th, []).append((_np / _pc - 1.0) * 100.0)
+            if _lo > 0:
+                by_th_rebs.setdefault(_th, []).append((_np / _lo - 1.0) * 100.0)
+
+    for _th, _plist in by_th_pcts.items():
+        if len(_plist) < 3:
+            continue
+        _avg_p = float(np.mean(_plist))
+        _red_r = float(np.mean([x > 0 for x in _plist]) * 100.0)
+        _reb_a = float(np.mean(by_th_rebs.get(_th) or [0.0]))
+        _zt_n = int(zt_by_theme.get(_th, 0))
+        _is_res = bool(
+            (_avg_p >= 0.40 and _red_r >= 58.0)
+            or (_zt_n >= 2 and _avg_p >= 0.30)
+            or (_zt_n >= 2 and _reb_a >= 2.5 and _avg_p >= -0.30)
+        )
+        _is_weak = bool((not _is_res) and _avg_p <= -0.80 and _red_r < 30.0 and _zt_n < 2)
+        live_theme_stats[_th] = {
+            "avg_pct": round(_avg_p, 2),
+            "red_ratio": round(_red_r, 1),
+            "rebound": round(_reb_a, 2),
+            "zt_cnt": _zt_n,
+        }
+        if _is_res:
+            live_resonating_themes.add(_th)
+        elif _is_weak:
+            live_weak_themes.add(_th)
+    return live_resonating_themes, live_weak_themes, live_theme_stats
+
+
 def run_unified_mode1_screener(
     quote_source: str = "tencent",
     top_n: int = 8,
     max_per_tag: int = 3,
     max_per_theme: int = 2,
     max_dragon: int = 6,
+    max_bign_radar: int = 10,
     max_stretch_z: float = 1.5,
     exclude_symbols: set[str] | None = None,
     large_cap_yi: float = 300.0,
     max_large_cap: int = 3,
+    exclude_large_from_main: bool = False,
+    use_live_bar: bool = False,
 ) -> dict[str, Any]:
-    """模式一：日 K 优质股精选池（中小弹性主榜 Top 8 + 独立🏛️大市值中军精选 Top 3 + 🐉妖股弱转强09:25~09:35果断买点引擎）."""
+    """模式一 V2.8.6：晚上日K选一版 → 早上叠加实时板块强弱全池子动态重排（偏弱板块只标不扣分）→ 尾盘支持一键拼接今日实时准日K全市场重算."""
     clock = compute_dynamic_sector_clock()
     if not clock.get("ok"):
         return clock
@@ -2528,6 +2752,70 @@ def run_unified_mode1_screener(
 
     latest_lake_dt = str(bars["dt"].max())
     exclude_set = set(exclude_symbols or set()) | unlock_syms
+
+    now_dt = datetime.now()
+    hhmm = int(now_dt.strftime("%H%M"))
+    today_str = now_dt.strftime("%Y-%m-%d")
+
+    # 路 2：尾盘/盘中实时准日 K 拼接引擎（0 积分 2~3 秒全主板拉取今日实时 K 线拼入末尾，真正用今日走势重算全套指标！）
+    live_bar_applied = False
+    live_bar_note = ""
+    full_live_snaps: dict[str, dict[str, Any]] = {}
+    if use_live_bar:
+        if today_str <= latest_lake_dt:
+            live_bar_note = f"本地湖已含今日({latest_lake_dt})完整收盘日K，直接使用最新日K重算"
+        elif now_dt.weekday() >= 5 or hhmm < 930:
+            live_bar_note = "当前非交易时段（未开盘），已回退至最新完整日K底池"
+        else:
+            all_bar_syms = bars["symbol"].unique().tolist()
+            try:
+                full_live_snaps = (
+                    fetch_tencent_realtime_snapshots(all_bar_syms)
+                    if quote_source == "tencent"
+                    else fetch_tdx_realtime_quotes(all_bar_syms)
+                )
+            except Exception:
+                full_live_snaps = {}
+            if full_live_snaps:
+                u_frac_eod = _estimate_intraday_u_frac(now_dt) if hhmm < 1457 else 1.0
+                meta_map = (
+                    bars.drop_duplicates("symbol", keep="last")
+                    .set_index("symbol")[["name", "theme", "l2", "close", "amount"]]
+                    .to_dict(orient="index")
+                )
+                synth_rows: list[dict[str, Any]] = []
+                for sym_s, sp_s in full_live_snaps.items():
+                    meta_s = meta_map.get(sym_s)
+                    if not meta_s:
+                        continue
+                    np_s = float(sp_s.get("Now", 0) or 0)
+                    op_s = float(sp_s.get("Open", 0) or np_s)
+                    hi_s = float(sp_s.get("Max", 0) or max(np_s, op_s))
+                    lo_s = float(sp_s.get("Min", 0) or min(np_s, op_s))
+                    amt_wan_s = float(sp_s.get("Amount", 0) or 0)
+                    if np_s <= 0 or op_s <= 0 or amt_wan_s <= 0:
+                        continue
+                    amt_yuan_est = (amt_wan_s * 1e4) / max(u_frac_eod, 0.12)
+                    synth_rows.append({
+                        "symbol": sym_s,
+                        "name": meta_s["name"],
+                        "theme": meta_s["theme"],
+                        "l2": meta_s["l2"],
+                        "dt": today_str,
+                        "open": op_s,
+                        "high": max(hi_s, op_s, np_s),
+                        "low": min(lo_s, op_s, np_s) if lo_s > 0 else min(op_s, np_s),
+                        "close": np_s,
+                        "amount": amt_yuan_est,
+                    })
+                if len(synth_rows) >= 200:
+                    synth_df = pd.DataFrame(synth_rows)
+                    bars = pd.concat([bars, synth_df], ignore_index=True).sort_values(["symbol", "dt"]).reset_index(drop=True)
+                    latest_lake_dt = today_str
+                    live_bar_applied = True
+                    live_bar_note = f"🌇 已实时拼接今日({today_str} {now_dt.strftime('%H:%M')})全主板 {len(synth_rows)} 只准日K重算"
+                else:
+                    live_bar_note = "实时行情返回不足，已回退至昨日完整日K底池"
 
     last_day_df = bars[bars["dt"] == latest_lake_dt]
     mkt_up_ratio = float((last_day_df["close"] > last_day_df["open"]).mean() * 100.0) if not last_day_df.empty else 50.0
@@ -2662,6 +2950,12 @@ def run_unified_mode1_screener(
         k_support = (1.0 if (lo_wick[-1] >= 0.35 and c_now >= ma20 * 0.98) else 0.0) + (
             1.0 if (-2.5 <= ret1 <= 2.0 and vr5 <= 0.85) else 0.0
         )
+        is_falling_bar = bool(c_now < o_now and ret1 <= -1.2 and l_now < float(l[-2]))
+        bign_info = _compute_adaptive_bign_features(
+            o=o, h=h, l=l, c=c, amt_yi=amt_yi, rets_all=rets_all, tr=tr, zt_flags=zt_flags,
+            bear_ov20=bear_ov20, pos60=pos60, is_true_fade=is_true_fade,
+            has_dump=has_dump, is_fishing_trap=is_fishing_trap,
+        )
 
         feats.append({
             "symbol": sym,
@@ -2671,6 +2965,7 @@ def run_unified_mode1_screener(
             "last_close": c_now,
             "last_open": o_now,
             "last_low": l_now,
+            "is_falling_bar": is_falling_bar,
             "ret1": round(ret1, 2),
             "ret5": round(ret5, 2),
             "ma5": round(ma5, 2),
@@ -2706,10 +3001,11 @@ def run_unified_mode1_screener(
             "f_vp_corr": f_vp_corr,
             "f_signed_amt": f_signed_amt,
             "f_vsa": f_vsa,
+            **bign_info,
         })
 
     if not feats:
-        return {"ok": True, "clock": clock, "as_of_date": latest_lake_dt, "df": pd.DataFrame(), "dragon_df": pd.DataFrame(), "tag_counts": {}}
+        return {"ok": True, "clock": clock, "as_of_date": latest_lake_dt, "df": pd.DataFrame(), "bign_radar_df": pd.DataFrame(), "dragon_df": pd.DataFrame(), "tag_counts": {}}
 
     fdf = pd.DataFrame(feats)
     fdf["rk_shrink"] = fdf["f_vol_shrink"].rank(pct=True) * 100.0
@@ -2766,18 +3062,18 @@ def run_unified_mode1_screener(
         & (fdf["stretch_z"].between(-0.4, max_stretch_z))
         & (~fdf["has_dump"]) & (~fdf["is_fishing_trap"])
     )
-    # ① 严格全市场批量共振·个股左侧双冰点（对齐 left_icepoint_scanner 4年实证：IS T+5 +5.57%/74%, OOS T+5 +2.99%/69%，孤立单发日一票否决）
+    # ① 严格全市场批量共振·超级冰点（OOS 2025-2026 T+5 +1.09% / 胜率 59.0%，高优 +5 分）
     ice20_cnt = int((fdf["left_ice_score"] >= 2.0).sum())
     vbot_cnt = int(fdf["is_vol_bot_raw"].sum())
     is_sharp_ice_res = (fdf["left_ice_score"] >= 2.3) & (ice20_cnt >= 10)
     is_vbot_ice_res = fdf["is_vol_bot_raw"] & (vbot_cnt >= 15)
-    m_stock_ice = (
+    m_res_ice = (
         (~m_active) & (~m_trend)
         & (is_sharp_ice_res | is_vbot_ice_res)
-        & (~fdf["is_true_fade"]) & (~fdf["is_fishing_trap"])
+        & (~fdf["is_true_fade"]) & (~fdf["has_dump"]) & (~fdf["is_fishing_trap"])
         & (fdf["amt20"] >= 1.5)
     )
-    # ② 板块 4 维左侧冰点共振（针对整条活跃主线回调见底，叠加 60 日热点记忆加分，杜绝僵尸低额股与刚断板A杀）
+    # ② 板块 4 维左侧冰点共振（针对整条活跃主线回调见底，叠加 60 日热点记忆 +3 分）
     m_sector_ice = (
         (~m_active) & (~m_trend)
         & fdf["theme"].isin(left_4d_themes)
@@ -2785,16 +3081,37 @@ def run_unified_mode1_screener(
         & (fdf["dd20"] <= -8.0)
         & (fdf["vr5"] <= 0.90)
         & (fdf["ret1"].between(-3.0, 2.5))
-        & (~fdf["is_true_fade"]) & (~fdf["is_fishing_trap"])
+        & (~fdf["is_true_fade"]) & (~fdf["has_dump"]) & (~fdf["is_fishing_trap"])
         & (fdf["amt20"] >= 1.2)
     )
-    # 板块冰点叠加 60 日热点记忆(+3分)；同时踩中「板块4维冰点 + 个股共振冰点」= 双重冰点共振(+4分)
-    fdf["is_dual_ice"] = m_sector_ice & m_stock_ice
+    # ③ 低位缩量压缩避险底（补齐 ~has_dump 与 ~is_falling_bar 拒绝巨量长阴派发与创新低中阴飞刀：实证三年收益+12.3%、回撤降至-12.07%、盈亏比2.04）
+    is_sharp_low = (fdf["ret5"] <= -7.5) & (fdf["ret1"].between(-2.5, 2.5)) & (fdf["vr5"] <= 0.85) & (fdf["pos60"] <= 40.0)
+    is_comp_low = (fdf["pos60"] <= 30.0) & (fdf["vol_compress"] <= 0.70) & (fdf["vr5"] <= 0.80) & (fdf["ret1"].between(-2.0, 2.0))
+    m_low_comp = (
+        (~m_active) & (~m_trend) & (~m_res_ice) & (~m_sector_ice)
+        & (is_sharp_low | is_comp_low)
+        & (~fdf["is_true_fade"]) & (~fdf["has_dump"]) & (~fdf["is_fishing_trap"]) & (~fdf["is_falling_bar"])
+        & (fdf["amt20"] >= 1.5)
+    )
+    # 超级共振冰点(+5分) + 板块冰点热点记忆(+3分) + 板块×超级共振双冰点(+4分)
+    fdf["is_dual_ice"] = m_sector_ice & m_res_ice
     sec_hot_mem = m_sector_ice & ((fdf["zt60"] >= 1) | (fdf["atk40"] >= 1))
+    # 牛熊自适应主线热度分位 -> 完整四维 100 分大 N 拐头分 BigN_Score
+    theme_heat_map = _build_theme_heat_pct_map(clock)
+    fdf["theme_heat_pct"] = fdf["theme"].map(lambda x: theme_heat_map.get(str(x), 50.0))
+    fdf["bign_score"] = (fdf["bign_s_base"] + 0.25 * fdf["theme_heat_pct"]).round(1)
+    # 主榜顶级少数 📈大N拐头（BigN_Score >= 75.0，仅放顶级高共识标的，既增厚样本外爆发力又不破坏低回撤防线）
+    m_bign_top = (
+        (~m_active) & (~m_trend) & (~m_sector_ice) & (~m_res_ice) & (~m_low_comp)
+        & fdf["is_bign_turn"]
+        & (fdf["bign_score"] >= 75.0)
+    )
     fdf["static_score"] = (
         fdf["static_score"]
+        + np.where(m_res_ice, 5.0, 0.0)
         + np.where(sec_hot_mem, 3.0, 0.0)
         + np.where(fdf["is_dual_ice"], 4.0, 0.0)
+        + np.where(m_bign_top, 8.0 + (fdf["bign_score"] - 75.0) * 0.30, 0.0)
     ).round(1)
 
     # 独立早盘观察池：🐉妖股弱转强（前3日有涨停 + 最新日放量真阴线分歧守MA20）
@@ -2808,30 +3125,95 @@ def run_unified_mode1_screener(
         & (~fdf["is_true_fade"])
     )
 
-    main_cand = fdf[m_active | m_trend | m_sector_ice | m_stock_ice].copy()
+    # 隐形假破位洗盘预备池（V2.8.4 实证：昨日缩量假破位 -5.0%~-3.5% 平时绝不入静态底池，唯有次日早盘板块共振+红开/站均价才动态激活，OOS T+5 +1.94%/胜率53.2%）
+    m_fake_break = (
+        (~m_active) & (~m_trend) & (~m_sector_ice) & (~m_res_ice) & (~m_low_comp) & (~m_bign_top)
+        & ((fdf["zt60"] >= 1) | (fdf["atk15"] >= 1))
+        & (fdf["zt5"] == 0)
+        & (~fdf["is_true_fade"]) & (~fdf["has_dump"]) & (~fdf["is_fishing_trap"])
+        & (fdf["ret1"] >= -5.0) & (fdf["ret1"] < -3.5)
+        & (fdf["vr5"] <= 1.05)
+        & (fdf["last_close"] >= fdf["ma20"] * 0.970)
+        & (fdf["stretch_z"].between(-1.0, max_stretch_z))
+        & (fdf["pos60"] <= 82.0)
+    )
+
+    is_live_session = bool((not live_bar_applied) and now_dt.weekday() < 5 and 925 <= hhmm <= 1505 and today_str > latest_lake_dt)
+    has_live_market = bool(is_live_session or live_bar_applied)
+    u_frac = _estimate_intraday_u_frac(now_dt) if is_live_session else 1.0
+
+    main_cand = fdf[m_active | m_trend | m_sector_ice | m_res_ice | m_low_comp | m_bign_top].copy()
     main_cand["类型标签"] = np.select(
-        [m_active[main_cand.index], m_trend[main_cand.index], m_sector_ice[main_cand.index], m_stock_ice[main_cand.index]],
-        ["🔥活跃回踩", "📐多头蓄势", "💎板块冰点", "🧊个股冰点"],
+        [
+            m_bign_top[main_cand.index],
+            m_active[main_cand.index],
+            m_trend[main_cand.index],
+            m_sector_ice[main_cand.index],
+            m_res_ice[main_cand.index],
+            m_low_comp[main_cand.index],
+        ],
+        ["📈大N拐头", "🔥活跃回踩", "📐多头蓄势", "💎板块冰点", "❄️超级共振冰点", "🧊低位缩量底"],
         default="",
     )
+    main_cand["_is_fake_break"] = False
     main_cand["tag_rk"] = main_cand.groupby("类型标签")["static_score"].rank(ascending=False, method="first")
-    main_sel = main_cand[main_cand["tag_rk"] <= max(max_per_tag + 3, 7)].sort_values("static_score", ascending=False).head(top_n + 16).copy()
+    # 盘中或「去掉大中军重排」时均扩大预捞候选池，确保踢掉 >=300亿 中军后仍有充足中小盘优质股递补满 Top N！
+    pool_limit = max(top_n + 72, 80) if has_live_market else (max(top_n * 5, 70) if exclude_large_from_main else max(top_n + 24, 36))
+    per_tag_pre = max(max_per_tag + 15, 20) if has_live_market else (max(max_per_tag * 4, 16) if exclude_large_from_main else max(max_per_tag + 5, 10))
+    main_sel = main_cand[main_cand["tag_rk"] <= per_tag_pre].sort_values("static_score", ascending=False).head(pool_limit).copy()
 
-    dragon_sel = fdf[m_dragon].sort_values(["prev3_zt", "amt20", "static_score"], ascending=[False, False, False]).head(max_dragon + 3).copy()
+    fake_sel = pd.DataFrame()
+    if is_live_session and m_fake_break.any():
+        fake_sel = fdf[m_fake_break].sort_values("static_score", ascending=False).head(30).copy()
+        fake_sel["类型标签"] = "⚡假破位共振"
+        fake_sel["_is_fake_break"] = True
+        main_sel = pd.concat([main_sel, fake_sel], ignore_index=True)
 
-    all_q_syms = list(dict.fromkeys(main_sel["symbol"].tolist() + dragon_sel["symbol"].tolist()))
-    snaps: dict[str, dict[str, Any]] = {}
-    if all_q_syms:
+    # 独立「📈自适应大N拐头雷达池」：盘中先捞 Top 30，叠加当日实时板块强弱+承接重排后再取 Top max_bign_radar
+    bign_pre_cap = max(max_bign_radar + 20, 30) if has_live_market else (max_bign_radar + 4)
+    bign_pool = fdf[fdf["is_bign_turn"] & (fdf["bign_score"] >= 60.0)].sort_values("bign_score", ascending=False)
+    bign_keep_idx: list[int] = []
+    bign_th_cnt: dict[str, int] = {}
+    for _bi, _br in bign_pool.iterrows():
+        _bth = str(_br["theme"])
+        if bign_th_cnt.get(_bth, 0) >= (6 if has_live_market else 3):
+            continue
+        bign_keep_idx.append(_bi)
+        bign_th_cnt[_bth] = bign_th_cnt.get(_bth, 0) + 1
+        if len(bign_keep_idx) >= bign_pre_cap:
+            break
+    bign_sel = bign_pool.loc[bign_keep_idx].copy() if bign_keep_idx else pd.DataFrame()
+
+    dragon_pre_cap = max(max_dragon + 9, 15) if has_live_market else (max_dragon + 3)
+    dragon_sel = fdf[m_dragon].sort_values(["prev3_zt", "amt20", "static_score"], ascending=[False, False, False]).head(dragon_pre_cap).copy()
+
+    # 盘中顺带抽样各主线流动性前 10 只代表股，0 积分一次批量测算「实时板块体温（强共振/中性/偏弱）」
+    theme_probe_syms: list[str] = []
+    if has_live_market:
+        for _th, _tg in fdf.groupby("theme", sort=False):
+            theme_probe_syms.extend(_tg.sort_values("amt20", ascending=False)["symbol"].head(10).tolist())
+
+    bign_syms = bign_sel["symbol"].tolist() if not bign_sel.empty else []
+    all_q_syms = list(dict.fromkeys(main_sel["symbol"].tolist() + bign_syms + dragon_sel["symbol"].tolist() + theme_probe_syms))
+    snaps: dict[str, dict[str, Any]] = dict(full_live_snaps) if full_live_snaps else {}
+    missing_q_syms = [x for x in all_q_syms if x not in snaps]
+    if missing_q_syms:
         try:
-            snaps = fetch_tencent_realtime_snapshots(all_q_syms) if quote_source == "tencent" else fetch_tdx_realtime_quotes(all_q_syms)
+            fetched_extra = fetch_tencent_realtime_snapshots(missing_q_syms) if quote_source == "tencent" else fetch_tdx_realtime_quotes(missing_q_syms)
+            snaps.update(fetched_extra)
         except Exception:
-            snaps = {}
+            pass
 
-    now_dt = datetime.now()
-    hhmm = int(now_dt.strftime("%H%M"))
-    today_str = now_dt.strftime("%Y-%m-%d")
-    is_live_session = bool(now_dt.weekday() < 5 and 925 <= hhmm <= 1505 and today_str > latest_lake_dt)
-    u_frac = _estimate_intraday_u_frac(now_dt) if is_live_session else 1.0
+    sym2theme = dict(zip(full_theme_df["symbol"], full_theme_df["theme"]))
+    live_resonating_themes: set[str] = set()
+    live_weak_themes: set[str] = set()
+    live_theme_stats: dict[str, dict[str, float]] = {}
+    if has_live_market and snaps:
+        live_resonating_themes, live_weak_themes, live_theme_stats = _compute_live_theme_temperature(
+            snaps=snaps,
+            probe_syms=theme_probe_syms,
+            sym2theme=sym2theme,
+        )
 
     # 妖股池早盘前 15 分钟拉取 1 分钟分时画像，用于防飞刀 + 前 5 分钟果断触发买入信号
     dragon_profiles: dict[str, dict[str, Any]] = {}
@@ -2844,9 +3226,11 @@ def run_unified_mode1_screener(
     main_rows: list[dict[str, Any]] = []
     for r in main_sel.to_dict(orient="records"):
         sym = r["symbol"]
+        is_fake_b = bool(r.get("_is_fake_break", False))
         s = snaps.get(sym, {})
         now_p = float(s.get("Now", 0) or r["last_close"])
         pre_c = float(s.get("LastClose", 0) or r["last_close"])
+        opn_p = float(s.get("Open", 0) or now_p)
         hi_p = float(s.get("Max", 0) or now_p)
         avg_p = float(s.get("Average", 0) or now_p)
         amt_yi_now = float(s.get("Amount", 0) or 0) / 1e4
@@ -2854,52 +3238,100 @@ def run_unified_mode1_screener(
         circ_cap_yi = round(float(s.get("CircCapYi", 0) or 0), 1)
 
         pct = round((now_p / pre_c - 1.0) * 100.0, 2) if pre_c > 0 else float(r["ret1"])
+        open_pct_live = round((opn_p / pre_c - 1.0) * 100.0, 2) if pre_c > 0 else 0.0
         vs_vwap = round((now_p / avg_p - 1.0) * 100.0, 2) if avg_p > 0 else 0.0
         fade_pct = round((hi_p / now_p - 1.0) * 100.0, 2) if (hi_p > 0 and now_p > 0) else 0.0
         est_amt_yi = (amt_yi_now / u_frac) if (is_live_session and amt_yi_now > 0) else (r["amt5"] * r["vr5"])
         vr5_live = round(est_amt_yi / max(r["amt5"], 0.01), 2)
 
-        is_ice_like = r["类型标签"] in ("🧊个股冰点", "💎板块冰点")
+        th_now = str(r["theme"])
+        in_live_res = bool(has_live_market and th_now in live_resonating_themes)
+        th_temp_badge = _format_theme_temp_badge(
+            th_now, live_theme_stats, live_resonating_themes, live_weak_themes, has_live_market
+        )
+
+        # 隐形假破位预备池：唯有盘中板块共振 + 个股自身红开或翻红站稳均价才动态激活，否则静默过滤不干扰主榜
+        if is_fake_b:
+            if not (in_live_res and ((open_pct_live >= 0.0 and vs_vwap >= -0.3) or (pct >= 0.5 and vs_vwap >= 0.0)) and fade_pct <= 1.8 and pct <= 7.0):
+                continue
+
+        is_ice_like = r["类型标签"] in ("❄️超级共振冰点", "🧊低位缩量底", "💎板块冰点")
         ma_def = r["ma10"] if not is_ice_like else r["ma20"]
         def_px = round(max(now_p * 0.952, ma_def * 0.985 if (ma_def > 0 and ma_def < now_p * 0.99) else now_p * 0.952), 2)
         tp1_px = round(now_p * 1.07, 2)
 
-        if not is_live_session:
+        if live_bar_applied:
+            # 尾盘准日 K 模式：已经用今日完整走势重算过底分；强共振板块再叠加正向重排加分，偏弱板块严守 0 扣分只给标识
+            v_delta = 10.0 if in_live_res else 0.0
+            v_state = "🌇 尾盘准日K·板块共振(+10)" if in_live_res else "🌇 尾盘准日K已重算"
+        elif not is_live_session:
             v_delta = 0.0
             v_state = "📋 日K底池·待盘中验真"
+        elif is_fake_b:
+            v_delta = 18.0
+            v_state = f"⚡ 假破位·早盘共振反核(开{open_pct_live:+.1f}%)"
         else:
             def_check = (r["last_low"] * 0.985) if is_ice_like else (r["ma20"] * 0.985)
             if now_p < def_check or pct <= -4.5:
                 v_delta = -25.0
                 v_state = "🔻 盘中破位·低看一眼"
             elif vs_vwap >= 0.0 and fade_pct <= 1.8 and pct >= 0.0:
-                v_delta = 10.0
-                v_state = "🟢 守线走强·可盘中买"
+                if in_live_res:
+                    v_delta = 22.0
+                    v_state = "🚀 板块共振·守线走强(+12)"
+                else:
+                    v_delta = 10.0
+                    v_state = "🟢 守线走强·可盘中买"
             elif -2.5 <= pct <= 0.5 and vr5_live <= 0.90:
-                v_delta = 4.0
-                v_state = "🟡 缩量守线·等尾盘"
+                if in_live_res and pct >= -1.5:
+                    v_delta = 8.0
+                    v_state = "⚡ 板块共振·缩量守线(+4)"
+                else:
+                    v_delta = 4.0
+                    v_state = "🟡 缩量守线·等尾盘"
             else:
                 v_delta = -12.0
                 v_state = "🟠 承接转弱·慎追"
 
         final_sc = round(float(r["static_score"]) + v_delta, 1)
-        dual_tag = "💎板块+🧊个股双冰点 · " if r.get("is_dual_ice") else ("💎主线4维板块冰点 · " if r["类型标签"] == "💎板块冰点" else "")
+        res_prefix = ""
+        if is_fake_b:
+            _ts = live_theme_stats.get(th_now, {})
+            res_prefix = f"⚡昨日假破位({r['ret1']:+.1f}%)×早盘[{th_now}]共振(均{_ts.get('avg_pct',0):+.1f}%/板{_ts.get('zt_cnt',0)}) · "
+        elif in_live_res and v_delta >= 8.0:
+            _ts = live_theme_stats.get(th_now, {})
+            res_prefix = f"🚀盘中[{th_now}]板块共振重排加分(均{_ts.get('avg_pct',0):+.1f}%/板{_ts.get('zt_cnt',0)}) · "
+        dual_tag = "💎板块+❄️共振双冰点 · " if r.get("is_dual_ice") else (
+            "❄️全市场批量共振冰点(+5) · " if r["类型标签"] == "❄️超级共振冰点" else (
+                "💎主线4维板块冰点 · " if r["类型标签"] == "💎板块冰点" else ""
+            )
+        )
         wash_tag = "🌀威科夫洗盘 · " if r.get("is_wyckoff_washout") else ""
         gene_txt = (
             f"60日{int(r['zt60'])}板/攻{int(r['atk40'])}次" if (r["zt60"] > 0 or r["atk40"] > 0)
             else f"阴套{r['bear_ov20']:.0f}%/波幅{r['vol_compress']:.2f}"
         )
-        if r.get("is_dual_ice"):
+        if is_fake_b:
+            gene_txt = f"⚡假破位共振 · {gene_txt}"
+        elif r["类型标签"] == "📈大N拐头":
+            gene_txt = f"📈大N({r.get('bign_score', 0):.0f}分·吞{r.get('bign_engulf', 0):.1f}x) · {gene_txt}"
+        elif r.get("is_dual_ice"):
             gene_txt = f"💎双冰点 · {gene_txt}"
         elif r.get("is_wyckoff_washout"):
             gene_txt = f"🌀洗盘 · {gene_txt}"
+        bign_prefix = (
+            f"📈自适应大N拐头({r.get('bign_score', 0):.1f}分：前{int(r.get('bign_days_surge', 0))}日起爆→缩峰{r.get('bign_dry', 0)*100:.0f}%/抬底+{r.get('bign_hl_atr', 0):.2f}ATR/吞没{r.get('bign_engulf', 0):.1f}x/热板{r.get('theme_heat_pct', 50):.0f}% · 宜次日回踩均线低吸) · "
+            if r["类型标签"] == "📈大N拐头"
+            else ""
+        )
         reason = (
-            f"{dual_tag}{wash_tag}底分{r['static_score']:.0f}(量价{r['dim_vp']:.0f}+形态{r['dim_shape']:.0f}+筹码{r['dim_chip']:.0f}) · "
+            f"{res_prefix}{bign_prefix}{dual_tag}{wash_tag}底分{r['static_score']:.0f}(量价{r['dim_vp']:.0f}+形态{r['dim_shape']:.0f}+筹码{r['dim_chip']:.0f}) · "
             f"阴量真套牢{r['bear_ov20']:.0f}%/缩峰{r['dryup_ratio']*100:.0f}%/Z={r['stretch_z']:+.2f}/位{r['pos60']:.0f}% · "
             f"防守{def_px:.2f} / 第一止盈{tp1_px:.2f}(+7%先落一半余仓保本)"
         )
         main_rows.append({
             "类型标签": r["类型标签"],
+            "板块体温": th_temp_badge,
             "盘中验真": v_state,
             "综合分": final_sc,
             "日K底分": float(r["static_score"]),
@@ -2935,29 +3367,45 @@ def run_unified_mode1_screener(
             pass
         all_main_df = all_main_df.sort_values(["综合分", "日K底分"], ascending=[False, False]).reset_index(drop=True)
 
-        # 大市值分流：≥ large_cap_yi 的慢牛/蓝筹不占弹性主榜排名，单独挑出最优秀的 Top max_large_cap 供稳健中军参考
+        # 大市值视图提取：V2.8.3 实证默认主榜全池公平竞争（不强制踢出≥300亿核心行业中军，3年+100.87% vs 强踢+14.93%）；
+        # 同时单独提供 Top max_large_cap 大市值中军参考表，若用户勾选 exclude_large_from_main 则切换纯中小盘弹性榜
         if large_cap_yi > 0 and "总市值(亿)" in all_main_df.columns:
             is_large_mask = all_main_df["总市值(亿)"].fillna(0.0) >= float(large_cap_yi)
             lc_pool = all_main_df[is_large_mask].copy()
-            sm_pool = all_main_df[~is_large_mask].copy()
+            sm_pool = all_main_df[~is_large_mask].copy() if exclude_large_from_main else all_main_df.copy()
         else:
             lc_pool = pd.DataFrame()
             sm_pool = all_main_df.copy()
 
-        # 主榜（中小/中盘高弹性池）按标签与板块配额精选 Top N
+        # 主榜（全池或去大中军弹性池）按标签与板块配额精选 Top N；当 top_n>8 时单标签上限自适应放宽，凑不满则按综合分递补满条数
+        eff_max_per_tag = max(max_per_tag, (top_n + 2) // 3)
         keep_idx = []
+        keep_set: set[int] = set()
         cnt_by_tag: dict[str, int] = {}
         cnt_by_theme: dict[str, int] = {}
         for idx_r, row_r in sm_pool.iterrows():
             tg = str(row_r["类型标签"])
             th_r = str(row_r["主线板块"])
-            if cnt_by_tag.get(tg, 0) >= max_per_tag or cnt_by_theme.get(th_r, 0) >= max_per_theme:
+            if cnt_by_tag.get(tg, 0) >= eff_max_per_tag or cnt_by_theme.get(th_r, 0) >= max_per_theme:
                 continue
             keep_idx.append(idx_r)
+            keep_set.add(idx_r)
             cnt_by_tag[tg] = cnt_by_tag.get(tg, 0) + 1
             cnt_by_theme[th_r] = cnt_by_theme.get(th_r, 0) + 1
             if len(keep_idx) >= top_n:
                 break
+        if len(keep_idx) < top_n:
+            for idx_r, row_r in sm_pool.iterrows():
+                if idx_r in keep_set:
+                    continue
+                th_r = str(row_r["主线板块"])
+                if cnt_by_theme.get(th_r, 0) >= max_per_theme:
+                    continue
+                keep_idx.append(idx_r)
+                keep_set.add(idx_r)
+                cnt_by_theme[th_r] = cnt_by_theme.get(th_r, 0) + 1
+                if len(keep_idx) >= top_n:
+                    break
         out_df = sm_pool.loc[keep_idx].sort_values(["综合分", "日K底分"], ascending=[False, False]).reset_index(drop=True) if keep_idx else pd.DataFrame()
 
         # 独立大市值中军精选池（不占主榜名额，每板块最多 2 只，挑最优秀的 Top max_large_cap）
@@ -3041,15 +3489,23 @@ def run_unified_mode1_screener(
                 d_state = f"⚪ 已过09:35窗(开{open_pct:+.1f}%→现{pct:+.1f}%)·尾盘绝不追"
                 d_pri = 0
 
+        d_th = str(r["theme"])
+        d_in_res = bool(has_live_market and d_th in live_resonating_themes)
+        d_temp_badge = _format_theme_temp_badge(
+            d_th, live_theme_stats, live_resonating_themes, live_weak_themes, has_live_market
+        )
+        # 妖股池早盘全池重排：板块强共振同档优先(+1)，偏弱板块严守 0 扣分只给标识
+        d_sort_pri = d_pri * 10 + (3 if d_in_res else 0)
         def_px = round(max(now_p * 0.95, r["ma20"] * 0.985), 2)
         tp1_px = round(now_p * 1.06, 2)
         d_row = {
-            "_pri": d_pri,
+            "_pri": d_sort_pri,
             "执行指令": buy_action,
+            "板块体温": d_temp_badge,
             "竞价核验状态": d_state,
             "symbol": sym,
             "name": r["name"],
-            "主线板块": r["theme"],
+            "主线板块": d_th,
             "近3日板/60日板": f"{int(r['prev3_zt'])}板 / {int(r['zt60'])}板",
             "昨日分歧阴线": f"{r['ret1']:+.1f}% (量比{r['vr5']:.2f}x)",
             "开盘(%)": open_pct,
@@ -3073,18 +3529,115 @@ def run_unified_mode1_screener(
             pass
         dragon_df = dragon_df.sort_values(["_pri", "涨跌(%)"], ascending=[False, False]).head(max_dragon).drop(columns=["_pri"]).reset_index(drop=True)
 
+    # 独立子表：📈 自适应大 N 拐头雷达池（全 ATR × CloseVol 真起爆阳 + 极致缩量强反包，次日早盘回踩均线承接/板块共振低吸专用）
+    bign_radar_rows: list[dict[str, Any]] = []
+    if not bign_sel.empty:
+        for br in bign_sel.to_dict(orient="records"):
+            bsym = br["symbol"]
+            bs = snaps.get(bsym, {})
+            b_now = float(bs.get("Now", 0) or br["last_close"])
+            b_pre = float(bs.get("LastClose", 0) or br["last_close"])
+            b_avg = float(bs.get("Average", 0) or b_now)
+            b_hi = float(bs.get("Max", 0) or b_now)
+            b_cap = round(float(bs.get("TotalCapYi", 0) or 0), 1)
+            b_pct = round((b_now / b_pre - 1.0) * 100.0, 2) if b_pre > 0 else float(br["ret1"])
+            b_vwap = round((b_now / b_avg - 1.0) * 100.0, 2) if b_avg > 0 else 0.0
+            b_fade = round((b_hi / b_now - 1.0) * 100.0, 2) if (b_hi > 0 and b_now > 0) else 0.0
+            b_th = str(br["theme"])
+            b_in_res = bool(has_live_market and b_th in live_resonating_themes)
+            b_temp_badge = _format_theme_temp_badge(
+                b_th, live_theme_stats, live_resonating_themes, live_weak_themes, has_live_market
+            )
+            b_live_bonus = 0.0
+            if live_bar_applied:
+                b_live_bonus = 8.0 if b_in_res else 0.0
+                b_state = "🌇 尾盘准日K·板块共振(+8)" if b_in_res else "🌇 尾盘准日K首阳确认·次日回踩低吸"
+            elif not is_live_session:
+                b_state = "📋 盘后首阳确认·次日盯回踩均线承接"
+            elif b_pct <= -4.0 or b_now < float(br["last_open"]) * 0.985:
+                b_live_bonus = -15.0
+                b_state = "🔻 盘中跌破拐头阳底·放弃"
+            elif b_in_res and b_vwap >= 0.0 and -1.0 <= b_pct <= 5.5 and b_fade <= 1.8:
+                b_live_bonus = 10.0
+                b_state = "🚀 板块共振·守线走强(+10)"
+            elif -2.0 <= b_pct <= 2.5 and b_vwap >= -0.4:
+                b_live_bonus = 8.0 if b_in_res else 4.0
+                b_state = "⚡ 板块共振·回踩承接(+8)" if b_in_res else "🟢 回踩均线·承接低吸窗口(+4)"
+            elif b_pct > 5.5:
+                b_live_bonus = -4.0
+                b_state = "⚠️ 已加速拉升·禁追高"
+            else:
+                b_live_bonus = 4.0 if b_in_res else 0.0
+                b_state = "🟡 震荡消化·观察均线支撑"
+            b_def = round(max(float(br["last_open"]) * 0.985, b_now * 0.945), 2)
+            b_tp1 = round(b_now * 1.08, 2)
+            b_base_sc = float(br["bign_score"])
+            b_final_sc = round(b_base_sc + b_live_bonus, 1)
+            b_tier = "🏆主榜顶级(≥75)" if b_base_sc >= 75.0 else "📡雷达观察(60~74)"
+            bign_radar_rows.append({
+                "分层": b_tier,
+                "板块体温": b_temp_badge,
+                "大N评分": b_final_sc,
+                "日K大N分": b_base_sc,
+                "盘中承接状态": b_state,
+                "symbol": bsym,
+                "name": br["name"],
+                "总市值(亿)": b_cap,
+                "主线板块": b_th,
+                "板块热度": f"{float(br['theme_heat_pct']):.0f}%",
+                "首阳拐头": f"{float(br['ret1']):+.2f}% (吞{float(br['bign_engulf']):.1f}x)",
+                "抬底/缩峰": f"+{float(br['bign_hl_atr']):.2f}ATR / 缩{float(br['bign_dry'])*100:.0f}%",
+                "现价": round(b_now, 2),
+                "涨跌(%)": b_pct,
+                "分时均价": round(b_avg, 2),
+                "建议防守位": b_def,
+                "第一止盈位": b_tp1,
+                "选股理由": (
+                    f"前{int(br['bign_days_surge'])}日主力起爆→缩量回调至峰{float(br['bign_dry'])*100:.0f}%/抬高底+{float(br['bign_hl_atr']):.2f}ATR"
+                    f"→拐头阳{float(br['ret1']):+.1f}%(ATR={float(br['bign_ret_atr']):.2f}x/Z={float(br['bign_ret_z']):.2f}x/吞没{float(br['bign_engulf']):.1f}x)"
+                    f"·主线热度{float(br['theme_heat_pct']):.0f}%（次日宜回踩分时均价承接低吸，防守{b_def:.2f}）"
+                ),
+            })
+    bign_radar_df = pd.DataFrame(bign_radar_rows)
+    if not bign_radar_df.empty:
+        try:
+            from quant.risk_shield import attach_risk_shield
+            bign_radar_df = attach_risk_shield(bign_radar_df, symbol_col="symbol", hide_danger=True, check_earnings_online=False)
+        except Exception:
+            pass
+        # 全池重排后按每板块最多 3 只精选 Top max_bign_radar（若勾选「去掉大中军重排」，同步剔除 >=300亿 中军让弹性大N递补）
+        if exclude_large_from_main and large_cap_yi > 0 and "总市值(亿)" in bign_radar_df.columns:
+            bign_radar_df = bign_radar_df[bign_radar_df["总市值(亿)"].fillna(0.0) < float(large_cap_yi)].copy()
+        bign_radar_df = bign_radar_df.sort_values(["大N评分", "日K大N分"], ascending=[False, False]).reset_index(drop=True)
+        b_final_idx = []
+        b_th_final: dict[str, int] = {}
+        for _bi2, _br2 in bign_radar_df.iterrows():
+            _t2 = str(_br2["主线板块"])
+            if b_th_final.get(_t2, 0) >= 3:
+                continue
+            b_final_idx.append(_bi2)
+            b_th_final[_t2] = b_th_final.get(_t2, 0) + 1
+            if len(b_final_idx) >= max_bign_radar:
+                break
+        bign_radar_df = bign_radar_df.loc[b_final_idx].reset_index(drop=True) if b_final_idx else pd.DataFrame()
+
     return {
         "ok": True,
         "clock": clock,
         "as_of_date": latest_lake_dt,
         "lake_freshness": clock.get("lake_freshness") or check_lake_freshness(latest_lake_dt),
         "is_live_session": is_live_session,
+        "live_bar_applied": live_bar_applied,
+        "live_bar_note": live_bar_note,
         "captured_at": now_dt.strftime("%H:%M:%S"),
         "df": out_df,
+        "bign_radar_df": bign_radar_df,
         "large_cap_df": large_cap_df,
         "dragon_df": dragon_df,
         "dragon_buy_alerts": dragon_buy_alerts,
         "lhb_heat_anchor": fetch_lhb_heat_anchor(),
         "tag_counts": tag_counts,
         "left_4d_themes": sorted(left_4d_themes),
+        "live_resonating_themes": sorted(live_resonating_themes),
+        "live_weak_themes": sorted(live_weak_themes),
     }
