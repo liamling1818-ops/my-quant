@@ -3114,14 +3114,18 @@ def run_unified_mode1_screener(
         + np.where(m_bign_top, 8.0 + (fdf["bign_score"] - 75.0) * 0.30, 0.0)
     ).round(1)
 
-    # 独立早盘观察池：🐉妖股弱转强（前3日有涨停 + 最新日放量真阴线分歧守MA20）
+    # 独立早盘观察池：🐉妖股弱转强 V2.8.7（3年15,897样本实证升级）：
+    # 1) 真阴分歧 (last_close < last_open, vr5>=1.25, ret1 in [-6.5, 2.0])
+    # 2) 放量十字星/小实体假阳分歧 (vr5>=1.8, ret1 in [-2.0, 2.5], |实体|<=2.5%，T+1胜率49.6%/均+0.42%)
+    # 3) 放宽高位主升 pos60<=97.0 (88~97区间T+1胜率50.9%/均+0.70%/T+5 +0.72%，捕捉无套牢盘真妖王)
+    _body_abs_pct = ((fdf["last_close"] - fdf["last_open"]).abs() / fdf["last_open"].replace(0, np.nan) * 100.0).fillna(99.0)
+    _is_neg_div = (fdf["last_close"] < fdf["last_open"]) & (fdf["vr5"] >= 1.25) & (fdf["ret1"].between(-6.5, 2.0))
+    _is_doji_div = (fdf["last_close"] >= fdf["last_open"]) & (fdf["vr5"] >= 1.80) & (fdf["ret1"].between(-2.0, 2.5)) & (_body_abs_pct <= 2.5)
     m_dragon = (
         (fdf["prev3_zt"] >= 1)
-        & (fdf["last_close"] < fdf["last_open"])
-        & (fdf["vr5"] >= 1.25)
-        & (fdf["ret1"].between(-6.5, 2.0))
+        & (_is_neg_div | _is_doji_div)
         & (fdf["last_close"] >= fdf["ma20"] * 0.98)
-        & (fdf["pos60"] <= 88.0)
+        & (fdf["pos60"] <= 97.0)
         & (~fdf["is_true_fade"])
     )
 
@@ -3215,9 +3219,9 @@ def run_unified_mode1_screener(
             sym2theme=sym2theme,
         )
 
-    # 妖股池早盘前 15 分钟拉取 1 分钟分时画像，用于防飞刀 + 前 5 分钟果断触发买入信号
+    # 妖股池早盘双买窗(09:30~10:30)持续拉取 1 分钟分时画像，用于防飞刀 + 一买/洗盘二买触发
     dragon_profiles: dict[str, dict[str, Any]] = {}
-    if is_live_session and 930 <= hhmm <= 1015 and not dragon_sel.empty:
+    if is_live_session and 930 <= hhmm <= 1030 and not dragon_sel.empty:
         try:
             dragon_profiles = fetch_tencent_intraday_profiles(dragon_sel["symbol"].tolist())
         except Exception:
@@ -3428,6 +3432,7 @@ def run_unified_mode1_screener(
     is_auction_win = bool(is_live_session and 925 <= hhmm < 930)
     is_first5m_win = bool(is_live_session and 930 <= hhmm <= 936)
     is_early_buy_win = bool(is_live_session and 925 <= hhmm <= 940)
+    is_washout_rebound_win = bool(is_live_session and 940 < hhmm <= 1030)
 
     for r in dragon_sel.to_dict(orient="records"):
         sym = r["symbol"]
@@ -3478,15 +3483,33 @@ def run_unified_mode1_screener(
                 buy_action = "❌ 放弃(转弱)"
                 d_state = f"❌ 开盘走弱(开{open_pct:+.1f}%→现{pct:+.1f}%/均{vs_vwap:+.1f}%)·不犹豫直接弃"
                 d_pri = 0
+        elif is_washout_rebound_win:
+            # 09:40~10:30 早盘妖股洗盘二次转强持续盯盘窗：必须持续跟踪并动态给预期与判定
+            if (0.5 <= pct <= 4.2) and vs_vwap >= 0.1 and not is_knife:
+                buy_action = "🚨 二买转强"
+                d_state = f"🚨 触发洗盘二买·放量翻上均价(开{open_pct:+.1f}%→现{pct:+.1f}%/均{vs_vwap:+.1f}%)"
+                d_pri = 5
+            elif (-3.0 <= pct <= 4.2) and vs_vwap < 0.1 and not is_knife:
+                buy_action = "👀 盯洗盘转强"
+                d_state = f"👀 洗盘蓄势(现{pct:+.1f}%/距均{vs_vwap:+.1f}%)·预期翻上均价{avg_p:.2f}出二买"
+                d_pri = 3
+            elif pct > 4.2 and vs_vwap >= 0.0:
+                buy_action = "⛔ 已拉高禁追"
+                d_state = f"✅ 已加速拉升(开{open_pct:+.1f}%→现{pct:+.1f}%)·偏离均价禁追高"
+                d_pri = 2
+            else:
+                buy_action = "❌ 放弃(走弱)"
+                d_state = f"❌ 洗盘破位/急跌(现{pct:+.1f}%/均{vs_vwap:+.1f}%)·不接飞刀直接弃"
+                d_pri = 0
         else:
-            # 已过 09:40 早盘决断窗：仅复盘强弱，严禁午盘/尾盘追高
+            # 已过 10:30 早盘双买窗：仅复盘强弱，严禁午盘/尾盘追高
             if pct >= 3.0 and vs_vwap >= 0.0:
                 buy_action = "⛔ 已过买窗"
-                d_state = f"✅ 早盘已转强(开{open_pct:+.1f}%→现{pct:+.1f}%)·已过09:35买窗禁追高"
+                d_state = f"✅ 早盘已转强(开{open_pct:+.1f}%→现{pct:+.1f}%)·已过10:30买窗禁追高"
                 d_pri = 2
             else:
                 buy_action = "❌ 放弃"
-                d_state = f"⚪ 已过09:35窗(开{open_pct:+.1f}%→现{pct:+.1f}%)·尾盘绝不追"
+                d_state = f"⚪ 已过10:30早盘窗(开{open_pct:+.1f}%→现{pct:+.1f}%)·尾盘绝不追"
                 d_pri = 0
 
         d_th = str(r["theme"])
@@ -3514,11 +3537,11 @@ def run_unified_mode1_screener(
             "分时均价": round(avg_p, 2),
             "建议防守位": def_px,
             "第一止盈位": tp1_px,
-            "纪律提醒": "仅看09:25竞价与09:30~09:35前5分果断买，博T+1溢价，绝不尾盘追",
+            "纪律提醒": "早盘双买窗：09:25~09:40一买 + 09:40~10:30洗盘翻上均价二买(全程盯预期)，绝不尾盘追",
             "选股理由": f"🐉妖股弱转强观察：前3日{int(r['prev3_zt'])}板+昨日放量分歧({r['ret1']:+.1f}%/量比{r['vr5']:.2f}x)守MA20({r['ma20']})",
         }
         dragon_rows.append(d_row)
-        if buy_action == "🚨 立即买入":
+        if buy_action in ("🚨 立即买入", "🚨 二买转强"):
             dragon_buy_alerts.append({k: v for k, v in d_row.items() if not k.startswith("_")})
     dragon_df = pd.DataFrame(dragon_rows)
     if not dragon_df.empty:

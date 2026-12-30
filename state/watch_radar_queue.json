@@ -1,6 +1,24 @@
 {
-  "updated_at": "2026-12-30 10:10:30",
+  "updated_at": "2026-12-30 15:01:00",
   "items": [
+    {
+      "symbol": "603897.SH",
+      "name": "长城科技",
+      "source_strategy": "🐉妖股弱转强尾盘先手 | 电网设备·首板次日强承接",
+      "buy_price": 27.2,
+      "defense_price": 26.2,
+      "target_price": 29.5,
+      "risk_summary": "56亿低估值(PE15.5)全流通 · 12-29首板后T+1逆44跌停收红+2.03%(换手7.7%/外盘53.6%)站上半年线26.79 · 防守26.20 / 一止盈29.50",
+      "position_status": "实盘持仓",
+      "cost_price": 27.2,
+      "watch_mode": "盘中实时盯盘",
+      "reverse_t_sell_price": 0.0,
+      "reverse_t_date": "",
+      "ai_action": "HOLD",
+      "ai_reason": "12-30尾盘27.20轻仓建仓博明日突破27.35反包主升",
+      "ai_updated_at": "2026-12-30 15:01:00",
+      "added_at": "2026-12-30 15:01:00"
+    },
     {
       "symbol": "603233.SH",
       "name": "大参林",
