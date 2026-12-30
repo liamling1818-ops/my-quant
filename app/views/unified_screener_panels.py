@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 from datetime import datetime as _dt
+import json
+from pathlib import Path
 import time
 from typing import Callable
 
 import pandas as pd
 import streamlit as st
+
+from config import BASE_DIR
 
 from ai.sentiment_anchor_engine import (
     add_to_catalyst_pool,
@@ -160,6 +164,156 @@ def render_layer1_global_header() -> tuple[dict, dict, dict, dict]:
     return clk, plan, news_ana, ev_res
 
 
+def _load_qlib_ai_signals() -> tuple[dict, dict[str, dict]]:
+    """读取 Qlib Golden26 盘后回流信号（latest JSON + 全市场最新交易日 Parquet 映射）."""
+    latest_path = BASE_DIR / "data" / "qlib_ai_latest.json"
+    parquet_path = BASE_DIR / "data" / "qlib_ai_signals.parquet"
+    latest_payload: dict = {}
+    ai_map: dict[str, dict] = {}
+    try:
+        if latest_path.exists():
+            latest_payload = json.loads(latest_path.read_text(encoding="utf-8"))
+    except Exception:
+        latest_payload = {}
+    try:
+        if parquet_path.exists():
+            pdf = pd.read_parquet(parquet_path, columns=["trade_date", "symbol", "ai_score", "ai_rank", "ai_pct_rank"])
+            if not pdf.empty:
+                max_dt = pdf["trade_date"].max()
+                sub = pdf[pdf["trade_date"] == max_dt]
+                for row in sub.itertuples(index=False):
+                    ai_map[str(row.symbol)] = {
+                        "ai_score": float(row.ai_score),
+                        "ai_rank": int(row.ai_rank),
+                        "ai_pct_rank": float(row.ai_pct_rank),
+                    }
+    except Exception:
+        ai_map = {}
+    return latest_payload, ai_map
+
+
+def _fmt_qlib_ai_badge(symbol: str, ai_map: dict[str, dict]) -> str:
+    """将全市场 AI_Score 分位格式化为模式一主榜双共振徽章."""
+    info = ai_map.get(str(symbol))
+    if not info:
+        return "—"
+    top_pct = max(0.1, round(100.0 - float(info["ai_pct_rank"]), 1))
+    rank_i = int(info["ai_rank"])
+    if top_pct <= 5.0:
+        return f"🔥 AI前{top_pct:.1f}% (#{rank_i})"
+    if top_pct <= 15.0:
+        return f"🤖 AI前{top_pct:.1f}% (#{rank_i})"
+    return f"AI前{top_pct:.0f}%"
+
+
+def _render_qlib_ai_table_section(
+    qlib_latest: dict,
+    m1_symbols: set[str],
+    clk: dict,
+    render_kline_fn: Callable,
+    render_ai_diag_fn: Callable,
+    key_prefix: str = "m1_qai",
+) -> None:
+    """渲染独立 Qlib Golden26 AI 多因子选股榜单（支持双共振标注、推入盯盘台与 K 线查看）."""
+    top30 = qlib_latest.get("top30") or []
+    if not top30:
+        st.info(
+            "尚未检测到 Qlib AI 选股回流文件（`my_quant/data/qlib_ai_latest.json`）。\n\n"
+            "收盘更新 CNEquity 后运行 `/Users/a58/Desktop/TEACHER/qlib/examples/my_quant_lab/run_daily.sh` 即可自动生成。"
+        )
+        return
+
+    mt = qlib_latest.get("market_timing") or {}
+    gate_lbl = mt.get("gate_label") or "—"
+    v25_sc = mt.get("mkt_v25_score")
+    sug_pos = mt.get("suggested_position_pct")
+    dt_str = qlib_latest.get("trade_date") or "-"
+    univ_cnt = qlib_latest.get("universe_count") or 0
+
+    h1, h2 = st.columns([3.6, 1.0])
+    h1.caption(
+        f"🤖 **Qlib Golden26（11自研 + 15精选量价 · T+5 非线性打分）** ｜ 数据日 `{dt_str}`（活跃非ST主板 `{univ_cnt}` 只）｜ "
+        f"V25闸门：**{gate_lbl}**（`{v25_sc}`分 · 建议仓位 `{sug_pos}%`）｜ 样本外实证：年化 `+18.45%` / 回撤 `-12.56%` / 夏普 `1.08`"
+    )
+    if h2.button("🔄 刷新本地AI表", use_container_width=True, key=f"{key_prefix}_reload_btn"):
+        st.rerun()
+
+    rows = []
+    for item in top30:
+        sym = str(item.get("symbol") or "")
+        top_pct = max(0.1, round(100.0 - float(item.get("ai_pct_rank", 0.0)), 1))
+        is_both = sym in m1_symbols
+        rows.append({
+            "AI排名": f"#{int(item['rank'])}",
+            "双共振": "🌟 规则+AI双共振" if is_both else "🤖 AI独立精选",
+            "名称(代码)": f"{item.get('name', '')} ({sym[:6]})",
+            "AI打分": f"{float(item['ai_score']):+.4f}",
+            "全市场分位": f"前 {top_pct:.1f}%",
+            "收盘 / 涨跌": f"{float(item['close']):.2f} ({float(item['ret1_pct']):+.2f}%)",
+            "20日均额": f"{float(item['amt20_yi']):.1f}亿",
+            "急杀冰点分": f"{item['left_ice_score']:+.2f}" if item.get("left_ice_score") is not None else "—",
+            "拉伸度(Z)": f"{item['stretch_z']:+.2f}" if item.get("stretch_z") is not None else "—",
+            "20日套牢偏离": f"{float(item['chip_overhead_20']) * 100:+.1f}%" if item.get("chip_overhead_20") is not None else "—",
+        })
+    qdf = pd.DataFrame(rows)
+    ev_q = st.dataframe(
+        qdf,
+        use_container_width=True,
+        hide_index=True,
+        height=min(460, 46 + 35 * len(qdf)),
+        on_select="rerun",
+        selection_mode="multi-row",
+        key=f"{key_prefix}_df",
+    )
+    sel_q = (ev_q.get("selection") or {}).get("rows") or []
+    if sel_q:
+        qc1, _ = st.columns([1.8, 3.2])
+        if qc1.button(f"📲 推入 AI 盯盘台 ({len(sel_q)}只 · Qlib AI选股)", type="primary", use_container_width=True, key=f"{key_prefix}_push_btn"):
+            payload_q = []
+            for i in sel_q:
+                it = top30[i]
+                px = float(it.get("close") or 0.0)
+                payload_q.append({
+                    "symbol": str(it["symbol"]),
+                    "name": str(it.get("name") or it["symbol"]),
+                    "source_strategy": f"🤖Qlib_Golden26 #{it['rank']} (AI {float(it['ai_score']):+.3f})",
+                    "buy_price": px,
+                    "defense_price": round(px * 0.94, 2) if px > 0 else 0.0,
+                    "target_price": round(px * 1.07, 2) if px > 0 else 0.0,
+                    "watch_mode": "盘中实时盯盘",
+                    "risk_summary": f"Qlib Golden26 Top#{it['rank']} · 均额{it['amt20_yi']}亿 · 冰点{it.get('left_ice_score')}",
+                })
+            cnt_q = push_to_watch_radar(payload_q)
+            st.session_state.pop("latest_watch_df", None)
+            st.success(f"✅ 已推送 {cnt_q} 只 Qlib AI 选股标的至 Tab 2【🤖 唯一 AI 盯盘台】！")
+
+    pick_it = top30[sel_q[-1]] if sel_q else top30[0]
+    p_sym = str(pick_it["symbol"])
+    p_name = str(pick_it.get("name") or p_sym)
+    p_px = float(pick_it.get("close") or 0.0)
+    with st.expander(f"📈 日K线 & 🤖 AI 诊断：{p_name} ({p_sym})", expanded=bool(sel_q)):
+        qk1, qk2, qk3 = st.columns([2.2, 0.9, 1.3])
+        qk1.caption(f"Qlib 排名：**#{pick_it['rank']}** ｜ AI打分 `{float(pick_it['ai_score']):+.4f}` ｜ 20日均额 `{pick_it['amt20_yi']}亿`")
+        q_days = qk2.selectbox("周期", options=[60, 90, 120, 250], index=2, format_func=lambda x: f"近 {x} 日", key=f"{key_prefix}_kdays")
+        run_ai_q = qk3.button(f"🤖 AI 分析 {p_name}", type="primary", use_container_width=True, key=f"{key_prefix}_ai_{p_sym}")
+        render_ai_diag_fn(
+            symbol=p_sym,
+            name=p_name,
+            row_context=pick_it,
+            market_context=st.session_state.get("sector_clock_res") or clk,
+            key_prefix=key_prefix,
+            trigger_now=run_ai_q,
+        )
+        render_kline_fn(
+            symbol=p_sym,
+            name=p_name,
+            buy_price=p_px,
+            defense_price=round(p_px * 0.94, 2) if p_px > 0 else 0.0,
+            target_price=round(p_px * 1.07, 2) if p_px > 0 else 0.0,
+            days=int(q_days),
+        )
+
+
 def render_mode1_unified_panel(
     clk: dict,
     render_kline_fn: Callable,
@@ -236,10 +390,21 @@ def render_mode1_unified_panel(
             if res_new.get("ok") and res_new.get("clock"):
                 st.session_state["sector_clock_res"] = overlay_live_market_clock(res_new["clock"])
 
+        qlib_latest, qlib_ai_map = _load_qlib_ai_signals()
         m1_res = st.session_state.get("m1_res")
         last_str = st.session_state.get("m1_last_str") or "-"
         if not m1_res:
             st.info("晚上点击 **「🚀 选股 / 早盘重排」** 出日K预案；次日开盘再点一次（或开 1 分钟重排）按实时板块全池重排；点 **「🚫 去掉大中军重排」** 可随时剔除 ≥300亿 中军纯排弹性股；尾盘 14:35 可点 **「🌇 尾盘准日K重算」**。")
+            if qlib_latest.get("top30"):
+                with st.expander(f"🤖 Qlib Golden26 AI 选股独立榜单 Top {len(qlib_latest['top30'])}（最新 `{qlib_latest.get('trade_date', '-')}`）", expanded=True):
+                    _render_qlib_ai_table_section(
+                        qlib_latest=qlib_latest,
+                        m1_symbols=set(),
+                        clk=clk,
+                        render_kline_fn=render_kline_fn,
+                        render_ai_diag_fn=render_ai_diag_fn,
+                        key_prefix="m1_qai_preview",
+                    )
             return
         if not m1_res.get("ok"):
             st.error(m1_res.get("error") or "模式一选股失败")
@@ -302,11 +467,13 @@ def render_mode1_unified_panel(
         )
 
         # === 所有选股表格全部收纳在同一排 Tab 中一键切换（零向下滚动！） ===
-        tab_main, tab_bign, tab_lc, tab_dragon = st.tabs([
+        qlib_top30 = qlib_latest.get("top30") or []
+        tab_main, tab_bign, tab_lc, tab_dragon, tab_qlib_ai = st.tabs([
             f"🌟 主榜优序 Top ({len(df_m1)})",
             f"📈 大N拐头雷达 ({len(bn_df)})",
             f"🏛️ 大市值中军 ({len(lc_df)})",
             f"🐉 妖股弱转强 ({len(ddf)})",
+            f"🤖 Qlib AI选股 ({len(qlib_top30)})",
         ])
 
         with tab_main:
@@ -347,6 +514,7 @@ def render_mode1_unified_panel(
                             "板块体温": r.get("板块体温", "📋 待开盘探测"),
                             "盘中验真": r["盘中验真"],
                             "优序分": f"{r['综合分']:.1f} ({r['日K底分']:.0f}{delta_s})",
+                            "🤖 AI共振": _fmt_qlib_ai_badge(r["symbol"], qlib_ai_map),
                             "名称(代码)": f"{r['name']} ({r['symbol'][:6]})",
                             "总市值": cap_s,
                             "主线板块": r["主线板块"],
@@ -722,6 +890,20 @@ def render_mode1_unified_panel(
                         target_price=float(pick_dr.get("第一止盈位") or 0),
                         days=int(dr_days),
                     )
+
+        with tab_qlib_ai:
+            m1_syms: set[str] = set()
+            for _sub in (df_m1, bn_df, lc_df, ddf):
+                if isinstance(_sub, pd.DataFrame) and not _sub.empty and "symbol" in _sub.columns:
+                    m1_syms.update(_sub["symbol"].astype(str).tolist())
+            _render_qlib_ai_table_section(
+                qlib_latest=qlib_latest,
+                m1_symbols=m1_syms,
+                clk=clk,
+                render_kline_fn=render_kline_fn,
+                render_ai_diag_fn=render_ai_diag_fn,
+                key_prefix="m1_qai_tab",
+            )
 
     if auto_m1:
         if run_m1 or run_eod_live or toggle_no_lc:

@@ -1,6 +1,6 @@
 {
   "version": "v2.6",
-  "updated_at": "2026-12-27",
+  "updated_at": "2026-12-30",
   "description": "my_quant 结构化量化因子注册表（记录所有已讨论/已落地/待研究的因子定义、参数、代码位置与寻优网格，供后续单因子 IC 与分层回测直接调用）",
   "factors": [
     {
@@ -482,6 +482,18 @@
       "default_params": {"zt_window": 10, "min_zt_cnt": 2, "pullback_days_range": [2, 5], "min_live_pct": 2.0},
       "sweep_grid": {"zt_window": [7, 10, 15], "pullback_days_max": [3, 5, 7], "min_live_pct": [1.5, 2.0, 3.5]},
       "notes": "2026-12-30 太极股份(002368.SZ)实战漏选案例沉淀：前3板人气龙连调3日收长下影假阳(dev20=+21.1%超mode1/2乖离红线、距上次涨停6日超dragon_df的3日窗口)，次日早盘随AI安全主线共振大涨+8.2%。待盘后2024-2026 PIT分桶验证，切忌无板块共振下盲目接高位飞刀"
+    },
+    {
+      "factor_id": "Qlib_Golden26_Score",
+      "name": "Qlib黄金26维非线性AI合成Alpha分（11自研+15精选量价×V25择时）",
+      "category": "ml_alpha_composite",
+      "status": "active",
+      "direction": "higher_better",
+      "formula": "LightGBM_T5(my_quant 11 custom factors + Alpha158 Top15 [VSUMD60,VSUMN60,VSUMP60,KLEN,ROC60,WVMA60,CORR30,CORD60,IMIN60,MIN60,CORR60,WVMA20,RSQR10,STD60,BETA60]) on active mainboard10cm (amt20>=1.5亿, 4<=close<=80)",
+      "code_refs": ["../qlib/examples/my_quant_lab/daily_golden26_pipeline.py", "data/qlib_ai_signals.parquet", "data/qlib_ai_latest.json"],
+      "default_params": {"train_range": ["2020-01-01", "2023-12-31"], "valid_range": ["2024-01-01", "2024-12-31"], "label_horizon": 5, "min_amt20_yi": 1.5, "topk": 20, "n_drop": 3},
+      "sweep_grid": {"topk": [10, 20, 30], "n_drop": [2, 3, 5], "retrain_freq": ["annual", "static_4plus1y"]},
+      "empirical_findings": "2025-01-01~2026-12-29严格样本外(纯主板10cm活跃池+T+5+Top20/Drop3+涨跌停+万2.5佣金+万5印花税，同期活跃主板等权基准+0.56%)：(1)满仓Rank IC=0.090(胜率83.1%)，策略年化+13.59%，扣费后超额年化+13.04%(IR=0.74)，超越纯Alpha158(+7.22%)与纯自研11因子(+12.56%)，Left_Ice_Score获全特征增益第1名；(2)叠加my_quant V25大盘严格关闸(t-1日收盘信号控仓，均仓48.8%)后，绝对年化跃升至+18.45%(超额+17.90%，IR=0.91)，最大回撤由-49.69%断崖压降至-12.56%，夏普+1.08、Calmar=1.47；(3)反面避坑：6个月短周期滚动早停易过拟合短期风格(-11.15%)，实盘锁定4+1年完整牛熊周期模型、每年重训一次。"
     }
   ]
 }
