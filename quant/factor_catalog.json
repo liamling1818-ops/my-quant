@@ -470,6 +470,18 @@
       "default_params": {"surge_window": [2, 10], "surge_atr_mult": 1.35, "turn_atr_range": [0.85, 2.30], "engulf_min": 0.90, "min_score_select": 72.0},
       "sweep_grid": {"min_score_select": [65.0, 72.0, 75.0], "mode": ["strict_atr_v1", "dual_scale_closevol", "v2_dry_engulf_comp"]},
       "empirical_findings": "2024-2026全主板186.8万行严格PIT四组对照实证(扣0.25%)：(1)严选ATR20真起爆阳V1(n=1444)：单因子最纯，2024 IS T+5 +1.29%(胜58.9%)/>=65分+1.99%(胜60.2%)，2025-2026 OOS >=72+开闸+0.72%/>=75+强拐头+开闸+1.06%(胜47.5%)，2026-12-08精挑19只含#1法拉电子/#2秦川机床(机器人)；(2)泛化Swing区间高点(去掉真起爆阳，n=8680)：证伪，2024 IS骤降至-0.28%~-1.53%，证明「主力真放量起爆阳」不可丢；(3)双尺度CloseVol×Robust_ATR(n=4995)与极致缩量强反包补偿V2(n=4861，精准抓出12-08日发精机#27)：纯独立跑低吸止损闭环因T+1/T+2追阳回吐(-0.22%)反亏-21.17%(回撤-30%)，但>=72分融合进V2.8.3四层闭环后，三年收益由基准+86.45%升至+94.45%(夏普+1.33->+1.42，2025 +20.8%->+25.4%，2026熊市+12.4%->+18.0%，代价为回撤-13.91%->-16.45%)。最佳用法：独立「📈自适应大N拐头雷达」配合次日早盘分时回踩均线低吸/板块共振，或>=72分精选融合主榜"
+    },
+    {
+      "factor_id": "PopularDragon_Washout_Resonance",
+      "name": "主线人气辨识度妖股·深洗承接×早盘板块共振反包",
+      "category": "sector_resonance",
+      "status": "candidate",
+      "direction": "higher_better",
+      "formula": "(zt_10d >= 2 | premarket_anchor_core) & pullback_days in [2,5] & close >= ma10*0.98 & (lower_shadow_ratio >= 0.35 | fake_yang_hold) & live_theme_resonating & (live_vs_vwap > 0 & live_pct >= 2.0)",
+      "code_refs": ["monitor/sector_clock.py:run_unified_mode1_screener", "monitor/sector_clock.py:run_three_scenarios_scanner"],
+      "default_params": {"zt_window": 10, "min_zt_cnt": 2, "pullback_days_range": [2, 5], "min_live_pct": 2.0},
+      "sweep_grid": {"zt_window": [7, 10, 15], "pullback_days_max": [3, 5, 7], "min_live_pct": [1.5, 2.0, 3.5]},
+      "notes": "2026-12-30 太极股份(002368.SZ)实战漏选案例沉淀：前3板人气龙连调3日收长下影假阳(dev20=+21.1%超mode1/2乖离红线、距上次涨停6日超dragon_df的3日窗口)，次日早盘随AI安全主线共振大涨+8.2%。待盘后2024-2026 PIT分桶验证，切忌无板块共振下盲目接高位飞刀"
     }
   ]
 }
