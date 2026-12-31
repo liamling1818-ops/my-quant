@@ -494,6 +494,42 @@
       "default_params": {"train_range": ["2020-01-01", "2023-12-31"], "valid_range": ["2024-01-01", "2024-12-31"], "label_horizon": 5, "min_amt20_yi": 1.5, "topk": 20, "n_drop": 3},
       "sweep_grid": {"topk": [10, 20, 30], "n_drop": [2, 3, 5], "retrain_freq": ["annual", "static_4plus1y"]},
       "empirical_findings": "2025-01-01~2026-12-29严格样本外(纯主板10cm活跃池+T+5+Top20/Drop3+涨跌停+万2.5佣金+万5印花税，同期活跃主板等权基准+0.56%)：(1)满仓Rank IC=0.090(胜率83.1%)，策略年化+13.59%，扣费后超额年化+13.04%(IR=0.74)，超越纯Alpha158(+7.22%)与纯自研11因子(+12.56%)，Left_Ice_Score获全特征增益第1名；(2)叠加my_quant V25大盘严格关闸(t-1日收盘信号控仓，均仓48.8%)后，绝对年化跃升至+18.45%(超额+17.90%，IR=0.91)，最大回撤由-49.69%断崖压降至-12.56%，夏普+1.08、Calmar=1.47；(3)反面避坑：6个月短周期滚动早停易过拟合短期风格(-11.15%)，实盘锁定4+1年完整牛熊周期模型、每年重训一次。"
+    },
+    {
+      "factor_id": "Dragon_DeepNeg_MA5_GapReversal",
+      "name": "妖股大阴守MA5×次日竞价高开真弱转强反包（V2.8.8）",
+      "category": "shortline_dragon",
+      "status": "active",
+      "direction": "higher_better",
+      "formula": "Yesterday: prev3_zt>=1 & zt60>=2 & close<open & ret1 in [-10.2%,-6.5%) & vr5>=1.20 & close>=ma5*0.99 & pos60<=97.0 & !is_true_fade; Today(09:25-09:40): open_pct in [+2.0%,+6.0%] & hold_ok (open_pct<0 hard veto to prevent A-kill)",
+      "code_refs": ["monitor/sector_clock.py:run_unified_mode1_screener"],
+      "default_params": {"ret1_range": [-10.2, -6.5], "vr5_min": 1.20, "ma5_tol": 0.99, "zt60_min": 2, "next_open_min": 2.0, "next_open_max": 6.0},
+      "sweep_grid": {"next_open_min": [1.5, 2.0, 2.5], "ma5_tol": [0.98, 0.99, 1.00]},
+      "notes": "2026-12-31 峨眉山A(000888.SZ)实战漏选升级：近60日7板总龙头前一日涨停、昨日放量1.31x大阴-7.91%仍守MA5(20.89)，次日竞价高开+5.43%走出极端该弱不弱反包冲+8.2%；配合max_dragon放宽至15并严卡大阴次日低开一票否决，精准抓核转强妖王同时隔离九阳股份类低开A杀"
+    },
+    {
+      "factor_id": "Trend_ProbeYang_Breakout",
+      "name": "中军/趋势股温和放量试盘阳线×次日主线共振突破（218万行PIT证伪）",
+      "category": "volume_price_breakout",
+      "status": "deprecated",
+      "direction": "higher_better",
+      "formula": "Yesterday: zt5==0 & close>=ma20 & pos60 in [30,85] & ret1 in [0.5%,5.8%] & close>open & vr5 in [1.15,2.30] & !has_dump & !is_fishing_trap",
+      "code_refs": ["monitor/sector_clock.py:run_unified_mode1_screener"],
+      "default_params": {"ret1_range": [0.5, 5.8], "vr5_range": [1.15, 2.30], "pos60_range": [30.0, 85.0]},
+      "sweep_grid": {"vr5_min": [1.15, 1.45, 1.85], "ret1_max": [2.5, 4.5, 5.8]},
+      "empirical_findings": "2024-2026全主板218万行严格PIT(扣双边0.25%成本)证伪归档：2024牛市IS虽正(+0.53%，多头+0.85%)，但2025-2026 OOS全分桶转负(-0.35%，胜42.3%；大阳4.5~5.8%暴亏-0.83%，胜39.6%)；即使加次日红开+板块共振T+5仍为-0.04%/T+2 -0.31%。同步证伪盲区③ pos60∈(82%,88%]活跃回踩(IS -0.88%/OOS -0.10%)。结论：模式一vr5<=1.05缩量锁与pos60<=82%红线绝对不能放宽。"
+    },
+    {
+      "factor_id": "Dragon_MildShrinkNeg_StrongGap",
+      "name": "妖股温和缩量锁仓首阴(vr5 0.80~1.05)×次日强高开(+2%~+6%)真弱转强（V2.8.9）",
+      "category": "shortline_dragon",
+      "status": "active",
+      "direction": "higher_better",
+      "formula": "Yesterday: prev3_zt>=1 & is_zt==0 & close<open & ret1 in [-6.5%,2.0%] & vr5 in [0.80,1.05) & close>=ma20*0.98 & pos60<=97.0 & amt20>=1.5; Today(09:25): open_pct in [+2.0%,+6.0%] & hold_vwap (HARD VETO if vr5 in [1.05,1.25) or vr5<0.80 or day4-5 zt5>=1&prev3_zt==0)",
+      "code_refs": ["monitor/sector_clock.py:run_unified_mode1_screener"],
+      "default_params": {"vr5_range": [0.80, 1.05], "ret1_range": [-6.5, 2.0], "next_open_range": [2.0, 6.0]},
+      "sweep_grid": {"vr5_low": [0.75, 0.80, 0.85], "next_open_min": [1.5, 2.0, 2.5]},
+      "empirical_findings": "2024-2026全主板218万行严格PIT(扣0.25%双边成本)呈现极清晰U型量比结构：(1)原拟放宽的vr5∈[1.05,1.25)尴尬阴跌区证伪(2024 -1.31%/2025 -0.34%/3年-0.12%)，且第4~5日断板回踩(zt5>=1&prev3_zt==0)全线暴亏(高开+板块共振OOS T+2 -1.31%/胜34.6%)彻底证伪；(2)意外挖出真金矿「温和缩量锁仓首阴 vr5∈[0.80,1.05) × 次日强高开+2%~+6%」(n=344)：2024 +0.80%(胜50.0%/盈亏1.44)、2025 +0.50%(胜43.0%/盈亏1.61)、2026大熊市 +1.14%(胜50.5%/盈亏1.44)！3年汇总日内T+1 +0.03%、隔夜T+2 +0.90%(胜48.3%)、波段T+5 +0.93%，收益为现行放量妖股池vr5>=1.25(+0.26%)的3.5倍！注意vr5<0.80过度缩量在2026熊市暴亏-1.38%，必须死锁下限0.80。"
     }
   ]
 }

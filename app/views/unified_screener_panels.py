@@ -219,7 +219,8 @@ def _render_qlib_ai_table_section(
     if not top30:
         st.info(
             "尚未检测到 Qlib AI 选股回流文件（`my_quant/data/qlib_ai_latest.json`）。\n\n"
-            "收盘更新 CNEquity 后运行 `/Users/a58/Desktop/TEACHER/qlib/examples/my_quant_lab/run_daily.sh` 即可自动生成。"
+            "收盘更新 CNEquity 后运行 Windows：`d:\\qlib\\examples\\my_quant_lab\\run_daily.ps1`"
+            " 或 macOS：`../qlib/examples/my_quant_lab/run_daily.sh` 即可自动生成。"
         )
         return
 

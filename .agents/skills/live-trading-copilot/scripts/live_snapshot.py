@@ -244,6 +244,7 @@ def main() -> None:
     m1 = run_unified_mode1_screener(
         quote_source=args.quote_source,
         top_n=args.top_n,
+        max_dragon=15,
         exclude_large_from_main=args.exclude_large,
         use_live_bar=args.eod_live_bar,
     )
@@ -274,7 +275,7 @@ def main() -> None:
     _print_table(
         m1.get("dragon_df", pd.DataFrame()),
         ["执行指令", "板块体温", "竞价核验状态", "symbol", "name", "主线板块", "开盘(%)", "现价", "涨跌(%)", "建议防守位"],
-        max_rows=8,
+        max_rows=15,
     )
 
     # 3. 集合竞价涨幅 Top 20（策略打分版）

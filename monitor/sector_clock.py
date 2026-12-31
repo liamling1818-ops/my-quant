@@ -2688,7 +2688,7 @@ def run_unified_mode1_screener(
     top_n: int = 8,
     max_per_tag: int = 3,
     max_per_theme: int = 2,
-    max_dragon: int = 6,
+    max_dragon: int = 15,
     max_bign_radar: int = 10,
     max_stretch_z: float = 1.5,
     exclude_symbols: set[str] | None = None,
@@ -3114,16 +3114,28 @@ def run_unified_mode1_screener(
         + np.where(m_bign_top, 8.0 + (fdf["bign_score"] - 75.0) * 0.30, 0.0)
     ).round(1)
 
-    # 独立早盘观察池：🐉妖股弱转强 V2.8.7（3年15,897样本实证升级）：
-    # 1) 真阴分歧 (last_close < last_open, vr5>=1.25, ret1 in [-6.5, 2.0])
-    # 2) 放量十字星/小实体假阳分歧 (vr5>=1.8, ret1 in [-2.0, 2.5], |实体|<=2.5%，T+1胜率49.6%/均+0.42%)
-    # 3) 放宽高位主升 pos60<=97.0 (88~97区间T+1胜率50.9%/均+0.70%/T+5 +0.72%，捕捉无套牢盘真妖王)
+    # 独立早盘观察池：🐉妖股弱转强 V2.8.9（218万行 2024-2026 严格PIT 4分支体系）：
+    # 1) 放量真阴分歧 (last_close < last_open, vr5>=1.25, ret1 in [-6.5, 2.0]；3年强高开T+2 +0.26%)
+    # 2) 🏆 温和缩量锁仓首阴金矿 (last_close < last_open, vr5 in [0.80, 1.05), ret1 in [-6.5, 2.0]；严卡次日强高开+2%~+6%才买：24 +0.80% / 25 +0.50% / 26熊市 +1.14%，3年T+2 +0.90%/T+5 +0.93%！严禁包含<0.80无承接或1.05~1.25阴跌出货区)
+    # 3) 放量十字星/小实体假阳分歧 (vr5>=1.8, ret1 in [-2.0, 2.5], |实体|<=2.5%，T+1胜率49.6%/均+0.42%)
+    # 4) 大阴守MA5反包预备 (last_close < last_open, ret1 in [-10.2, -6.5), vr5>=1.20, close>=ma5*0.99, zt60>=2；次日严卡高开+2%~+6%防A杀)
+    # 5) 放宽高位主升 pos60<=97.0 (88~97区间T+1胜率50.9%/均+0.70%/T+5 +0.72%，捕捉无套牢盘真妖王)
     _body_abs_pct = ((fdf["last_close"] - fdf["last_open"]).abs() / fdf["last_open"].replace(0, np.nan) * 100.0).fillna(99.0)
     _is_neg_div = (fdf["last_close"] < fdf["last_open"]) & (fdf["vr5"] >= 1.25) & (fdf["ret1"].between(-6.5, 2.0))
+    _is_shrink_lock_div = (fdf["last_close"] < fdf["last_open"]) & (fdf["vr5"] >= 0.80) & (fdf["vr5"] < 1.05) & (fdf["ret1"].between(-6.5, 2.0))
     _is_doji_div = (fdf["last_close"] >= fdf["last_open"]) & (fdf["vr5"] >= 1.80) & (fdf["ret1"].between(-2.0, 2.5)) & (_body_abs_pct <= 2.5)
+    _is_deep_neg_div = (
+        (fdf["last_close"] < fdf["last_open"])
+        & (fdf["ret1"] >= -10.2) & (fdf["ret1"] < -6.5)
+        & (fdf["vr5"] >= 1.20)
+        & (fdf["last_close"] >= fdf["ma5"] * 0.99)
+        & (fdf["zt60"] >= 2)
+    )
+    fdf["is_shrink_lock_div"] = _is_shrink_lock_div
+    fdf["is_deep_neg_div"] = _is_deep_neg_div
     m_dragon = (
         (fdf["prev3_zt"] >= 1)
-        & (_is_neg_div | _is_doji_div)
+        & (_is_neg_div | _is_shrink_lock_div | _is_doji_div | _is_deep_neg_div)
         & (fdf["last_close"] >= fdf["ma20"] * 0.98)
         & (fdf["pos60"] <= 97.0)
         & (~fdf["is_true_fade"])
@@ -3188,7 +3200,7 @@ def run_unified_mode1_screener(
             break
     bign_sel = bign_pool.loc[bign_keep_idx].copy() if bign_keep_idx else pd.DataFrame()
 
-    dragon_pre_cap = max(max_dragon + 9, 15) if has_live_market else (max_dragon + 3)
+    dragon_pre_cap = max(max_dragon + 8, 25) if has_live_market else max(max_dragon + 3, 18)
     dragon_sel = fdf[m_dragon].sort_values(["prev3_zt", "amt20", "static_score"], ascending=[False, False, False]).head(dragon_pre_cap).copy()
 
     # 盘中顺带抽样各主线流动性前 10 只代表股，0 积分一次批量测算「实时板块体温（强共振/中性/偏弱）」
@@ -3447,11 +3459,28 @@ def run_unified_mode1_screener(
         vs_vwap = round((now_p / avg_p - 1.0) * 100.0, 2) if avg_p > 0 else 0.0
         vs_open = round((now_p / opn_p - 1.0) * 100.0, 2) if opn_p > 0 else 0.0
         is_knife = bool(prof.get("is_falling_knife", False))
+        is_deep_neg_bar = bool(r.get("is_deep_neg_div", False) or float(r["ret1"]) < -6.5)
+        is_shrink_lock_bar = bool(r.get("is_shrink_lock_div", False))
 
         buy_action = "📋 盘后预案"
         if not is_live_session:
-            d_state = "⏳ 明日09:25盯竞价 & 09:30~09:35前5分(满足即直出买入信号)"
-            d_pri = 1
+            if is_shrink_lock_bar:
+                d_state = "🏆 缩量锁仓首阴(vr5 0.8~1.05)：明日09:25仅限强高开+2%~+6%买(低/平开一律弃)"
+                d_pri = 2
+            elif is_deep_neg_bar:
+                d_state = "⏳ 大阴守MA5反包预案：明日09:25仅限高开+2%~+6%真弱转强才买(低开严禁)"
+                d_pri = 1
+            else:
+                d_state = "⏳ 明日09:25盯竞价 & 09:30~09:35前5分(满足即直出买入信号)"
+                d_pri = 1
+        elif is_shrink_lock_bar and open_pct < 2.0:
+            buy_action = "⛔ 放弃(未强高开)"
+            d_state = f"⚪ 缩量锁仓首阴(vr5={r['vr5']:.2f}x)未强高开({open_pct:+.1f}%<+2%)·按PIT铁律弃"
+            d_pri = 0
+        elif is_deep_neg_bar and open_pct < 0.0:
+            buy_action = "⛔ 放弃(大阴低开)"
+            d_state = f"🔻 昨日大阴({r['ret1']:+.1f}%)且今日低开({open_pct:+.1f}%)·防A杀一票否决"
+            d_pri = 0
         elif open_pct < -3.5:
             buy_action = "⛔ 放弃(核按)"
             d_state = f"🔻 核按深低开({open_pct:+.1f}%)·严防接飞刀"
@@ -3463,7 +3492,35 @@ def run_unified_mode1_screener(
         elif is_early_buy_win:
             # 09:25~09:40 黄金决断窗：判定达标毫不犹豫直接给买入信号
             hold_ok = True if is_auction_win else (now_p >= opn_p * 0.998 and vs_vwap >= -0.2 and not is_knife)
-            if -3.5 <= open_pct <= -0.5 and hold_ok:
+            if is_shrink_lock_bar:
+                # 🏆 V2.8.9 温和缩量锁仓首阴金矿专属闸门：已过 open_pct in [+2.0%, +6.0%]，守开盘/均线直接最高优一买
+                if 2.0 <= open_pct <= 6.0 and hold_ok and pct <= 8.0:
+                    buy_action = "🚨 立即买入"
+                    d_state = f"🏆 立即买入·缩量锁仓强高开(vr5={r['vr5']:.2f}x/开{open_pct:+.1f}%/现{pct:+.1f}%)"
+                    d_pri = 6
+                else:
+                    buy_action = "❌ 放弃(高开回落)"
+                    d_state = f"❌ 缩量首阴强高开转弱(开{open_pct:+.1f}%→现{pct:+.1f}%/均{vs_vwap:+.1f}%)·直接弃"
+                    d_pri = 0
+            elif is_deep_neg_bar:
+                # 大阴守MA5专属硬闸门：唯有高开+2.0%~+6.0%超级该弱不弱才直给一买，绝不碰低开
+                if 2.0 <= open_pct <= 6.0 and hold_ok and pct <= 8.0:
+                    buy_action = "🚨 立即买入"
+                    d_state = f"🚨 立即买入·大阴高开真反包(昨{r['ret1']:+.1f}%→开{open_pct:+.1f}%/现{pct:+.1f}%)"
+                    d_pri = 5
+                elif (not is_auction_win) and (0.0 <= open_pct < 2.0) and pct >= 2.5 and vs_vwap >= 0.3 and not is_knife:
+                    buy_action = "🚨 立即买入"
+                    d_state = f"🚨 立即买入·大阴前5分暴力反包(开{open_pct:+.1f}%→现{pct:+.1f}%)"
+                    d_pri = 5
+                elif is_auction_win and (0.0 <= open_pct < 2.0):
+                    buy_action = "⏳ 盯09:30~09:35"
+                    d_state = f"⏳ 大阴平/微高开({open_pct:+.1f}%)·盯前5分放量拉破+2.5%才买"
+                    d_pri = 3
+                else:
+                    buy_action = "❌ 放弃(转弱)"
+                    d_state = f"❌ 大阴反包失败(开{open_pct:+.1f}%→现{pct:+.1f}%)·防退潮直接弃"
+                    d_pri = 0
+            elif -3.5 <= open_pct <= -0.5 and hold_ok:
                 buy_action = "🚨 立即买入"
                 d_state = f"🚨 立即买入·小低开该弱不弱(开{open_pct:+.1f}%/现{pct:+.1f}%/均{vs_vwap:+.1f}%)"
                 d_pri = 5
@@ -3537,8 +3594,20 @@ def run_unified_mode1_screener(
             "分时均价": round(avg_p, 2),
             "建议防守位": def_px,
             "第一止盈位": tp1_px,
-            "纪律提醒": "早盘双买窗：09:25~09:40一买 + 09:40~10:30洗盘翻上均价二买(全程盯预期)，绝不尾盘追",
-            "选股理由": f"🐉妖股弱转强观察：前3日{int(r['prev3_zt'])}板+昨日放量分歧({r['ret1']:+.1f}%/量比{r['vr5']:.2f}x)守MA20({r['ma20']})",
+            "纪律提醒": (
+                "🏆缩量锁仓金矿(3年T+2 +0.90%)：仅限09:25强高开+2%~+6%守均买，低/平开一律弃"
+                if is_shrink_lock_bar
+                else "早盘双买窗：09:25~09:40一买 + 09:40~10:30洗盘翻上均价二买(全程盯预期)，绝不尾盘追"
+            ),
+            "选股理由": (
+                f"🏆妖股缩量锁仓首阴：前3日{int(r['prev3_zt'])}板+昨温和缩阴({r['ret1']:+.1f}%/量比{r['vr5']:.2f}x)守MA20({r['ma20']})"
+                if is_shrink_lock_bar
+                else (
+                    f"🔥妖股大阴守MA5反包：前3日{int(r['prev3_zt'])}板+昨大阴({r['ret1']:+.1f}%/量比{r['vr5']:.2f}x)守MA5({r['ma5']})"
+                    if is_deep_neg_bar
+                    else f"🐉妖股弱转强观察：前3日{int(r['prev3_zt'])}板+昨日放量分歧({r['ret1']:+.1f}%/量比{r['vr5']:.2f}x)守MA20({r['ma20']})"
+                )
+            ),
         }
         dragon_rows.append(d_row)
         if buy_action in ("🚨 立即买入", "🚨 二买转强"):
