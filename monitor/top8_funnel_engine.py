@@ -492,7 +492,7 @@ def run_outer_funnel_step(
     t0 = time.time()
     now_dt = now_dt_override or datetime.now()
     today_str = now_dt.strftime("%Y-%m-%d")
-    now_ts = time.time()
+    now_ts = now_dt.timestamp() if now_dt_override is not None else time.time()
     phase_code, phase_label = get_trading_phase(now_dt)
     is_live = phase_code != "PREMARKET"
     day_frac = _estimate_day_frac(now_dt) if is_live else 1.0
@@ -611,58 +611,87 @@ def run_outer_funnel_step(
         if is_live and sym in anchor_flyers:
             continue
 
-        # --- B. 检查是否命中「区间硬淘汰」---
+        # --- B. 检查是否命中「红/黄两级淘汰」(HARD 黑名单 vs SOFT 冷静观察室) ---
         elim_reason = ""
+        elim_level = ""
         if is_live and (not is_conv):
             if def_p > 0 and now_p < def_p * 0.992:
-                elim_reason = f"破防守位({now_p:.2f}<{def_p:.2f})"
+                elim_reason, elim_level = f"破防守位({now_p:.2f}<{def_p:.2f})", "HARD"
             elif pct <= -4.5:
-                elim_reason = f"深跌超限({pct:+.2f}%)"
+                elim_reason, elim_level = f"深跌超限({pct:+.2f}%)", "HARD"
             elif phase_code == "P1_AUCTION":
                 if is_sl and open_pct < 2.0:
-                    elim_reason = f"缩量首阴未强高开({open_pct:+.1f}%<+2%)"
+                    elim_reason, elim_level = f"缩量首阴未强高开({open_pct:+.1f}%<+2%)", "HARD"
                 elif is_dn and open_pct < 0.0:
-                    elim_reason = f"大阴守MA5低开防A杀({open_pct:+.1f}%)"
+                    elim_reason, elim_level = f"大阴守MA5低开防A杀({open_pct:+.1f}%)", "HARD"
                 elif is_dragon and (open_pct < -3.5 or open_pct > 6.0):
-                    elim_reason = f"妖股开盘出界({open_pct:+.1f}%)"
+                    elim_reason, elim_level = f"妖股开盘出界({open_pct:+.1f}%)", "HARD"
             elif phase_code == "P2_RESONANCE":
-                if dd_hi > 2.2 and vw < -0.3:
-                    elim_reason = f"冲高回落破均(回撤{dd_hi:.1f}%)"
-                elif is_sl and open_pct < 2.0:
-                    elim_reason = f"缩量首阴未强高开({open_pct:+.1f}%)"
+                if is_sl and open_pct < 2.0:
+                    elim_reason, elim_level = f"缩量首阴未强高开({open_pct:+.1f}%)", "HARD"
+                elif dd_hi > 2.2 and vw < -0.3:
+                    elim_reason, elim_level = f"冲高回落破均(回撤{dd_hi:.1f}%)", "SOFT"
             elif phase_code == "P3_PRUNE":
                 if is_dragon and pct < 2.5:
-                    elim_reason = "10:30已过妖股双买窗自动清退"
+                    elim_reason, elim_level = "10:30已过妖股双买窗自动清退", "HARD"
                 elif dd_hi > 2.2 and vw < -0.3:
-                    elim_reason = f"冲高回落破均(回撤{dd_hi:.1f}%)"
+                    elim_reason, elim_level = f"冲高回落破均(回撤{dd_hi:.1f}%)", "SOFT"
                 elif est_vr5 < 0.65 and vw < -0.5:
-                    elim_reason = f"缩量阴跌均线下(量比{est_vr5:.2f}x)"
+                    elim_reason, elim_level = f"缩量阴跌均线下(量比{est_vr5:.2f}x)", "SOFT"
             elif phase_code == "P4_AFTERNOON":
                 if is_dragon and pct < 3.0:
-                    elim_reason = "午后不追未转强妖股"
+                    elim_reason, elim_level = "午后不追未转强妖股", "HARD"
                 elif dd_hi > 2.4 and vw < -0.3:
-                    elim_reason = f"午后回落破均(回撤{dd_hi:.1f}%)"
+                    elim_reason, elim_level = f"午后回落破均(回撤{dd_hi:.1f}%)", "SOFT"
             elif phase_code == "P5_TAIL":
                 if is_dragon:
-                    elim_reason = "尾盘严禁追妖股"
-                elif dd_hi > 1.8:
-                    elim_reason = f"尾盘长上影({dd_hi:.1f}%)"
+                    elim_reason, elim_level = "尾盘严禁追妖股", "HARD"
                 elif ret5_now > 9.5:
-                    elim_reason = f"5日获利盘过厚({ret5_now:+.1f}%)防次日兑现"
+                    elim_reason, elim_level = f"5日获利盘过厚({ret5_now:+.1f}%)防次日兑现", "HARD"
+                elif dd_hi > 1.8:
+                    elim_reason, elim_level = f"尾盘长上影({dd_hi:.1f}%)", "SOFT"
 
-        # 若曾被淘汰，只有走出「深水V反翻红且站稳均线」才允许复活
+        # 3 通道条件复活：HARD 仅限深水V反；SOFT 满 5 分钟冷静期后支持「板块回流转强 / 放量反包新高 / 深水V反」
         if sym in eliminated and not elim_reason:
-            if not (is_live and rebound_lo >= 4.2 and pct > 0.3 and vw >= 0.1):
-                continue
-            else:
+            e_info = eliminated[sym]
+            e_lvl = str(e_info.get("level") or "HARD")
+            cooled_ok = (now_ts - float(e_info.get("ts") or 0.0)) >= 300.0
+            revive_msg = ""
+            if is_live and rebound_lo >= 4.2 and pct > 0.3 and vw >= 0.1 and est_vr5 >= 1.2:
+                revive_msg = f"🌊 深水V反复活: {item['name']}({sym[:6]}) 自低拉起+{rebound_lo:.1f}%站回均价"
+            elif is_live and e_lvl == "SOFT" and cooled_ok:
+                if (theme_anchor_cnt.get(th, 0) >= 1 or th in live_res_themes) and pct >= 0.5 and vw >= 0.2 and dd_hi <= 1.5:
+                    revive_msg = f"🔥 板块回流复活: {item['name']}({sym[:6]}) [{th}] 翻红{pct:+.1f}%站稳均价"
+                elif est_vr5 >= 1.3 and dd_hi <= 0.5 and pct >= 1.0 and vw >= 0.2:
+                    revive_msg = f"⚡ 放量反包新高复活(等回踩): {item['name']}({sym[:6]}) 量比{est_vr5:.2f}x逼近日高"
+                    pulse_watch[sym] = {
+                        "name": item["name"],
+                        "peak_pct": round(pct, 2),
+                        "peak_price": round(hi_p, 2),
+                        "vr5": round(est_vr5, 2),
+                        "first_ts": now_ts,
+                        "status": "WAIT_PULLBACK",
+                    }
+            if revive_msg:
                 del eliminated[sym]
-                _log(f"🌊 深水V反复活: {item['name']}({sym[:6]}) 自低拉起+{rebound_lo:.1f}%站回均价")
+                _log(revive_msg)
+            else:
+                continue
 
         if elim_reason:
-            if sym not in eliminated:
-                eliminated[sym] = {"name": item["name"], "reason": elim_reason, "ts": now_ts, "phase": phase_code}
-                if sym in prev_top8:
-                    _log(f"🔻 Top8淘汰: {item['name']}({sym[:6]}) — {elim_reason}")
+            prev_e = eliminated.get(sym)
+            # 新淘汰 或 由 SOFT 恶化升级为 HARD 时记录/更新
+            if (prev_e is None) or (prev_e.get("level") == "SOFT" and elim_level == "HARD"):
+                eliminated[sym] = {
+                    "name": item["name"],
+                    "reason": elim_reason,
+                    "level": elim_level or "HARD",
+                    "ts": now_ts,
+                    "phase": phase_code,
+                }
+                if sym in prev_top8 or elim_level == "HARD":
+                    icon = "🔴" if elim_level == "HARD" else "🟡"
+                    _log(f"{icon} {'硬淘汰' if elim_level == 'HARD' else '软淘汰(冷静5m)'}: {item['name']}({sym[:6]}) — {elim_reason}")
             continue
 
         # --- C. 放量异动 → 等缩量回踩两段式状态机（绝不追异动尖峰！）---
