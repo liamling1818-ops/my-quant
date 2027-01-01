@@ -37,7 +37,15 @@ description: A股纯主板 10cm 盘中实时盯盘副驾驶与动态缩容决策
 
 # 尾盘 14:30~14:55 专享：拼接全主板今日实时行情为「今日准日K」重算全套策略排名
 .\.venv\Scripts\python.exe .agents/skills/live-trading-copilot/scripts/live_snapshot.py --eod-live-bar --exclude-large
+
+# 🎯 双频 Top 8 动态优胜劣汰模式（盘中高频盯盘主力！）
+# 外圈（每 60s 扫 60~90 只扩容母池：起飞转锚定 + 放量异动等回踩 + 按5区间优胜劣汰锁 Top 8）
+.\.venv\Scripts\python.exe .agents/skills/live-trading-copilot/scripts/live_snapshot.py --top8-outer
+# 内圈（每 10~20s 极速盯死「实盘持仓置顶 + Top 8 靶心」，耗时 ~0.3s）
+.\.venv\Scripts\python.exe .agents/skills/live-trading-copilot/scripts/live_snapshot.py --top8-tick
 ```
+
+> **Top 8 双频核心铁律**：① **实盘持仓单独置顶监控，不占 8 席名额**，Top 8 纯粹聚焦可买新机会；② **起飞股（≥+6.8%/涨停）绝不追高，自动转 `⚓起飞锚定` 释放席位**，反向给母池中**同板块、策略分高、高辨识度（60日涨停/筹码轻）且未启动**的标的加分晋级；③ **放量异动绝不追尖峰**，先记入 `⏳放量异动·等缩量回踩`，待其缩量回踩贴近分时均价 VWAP 止跌企稳才触发 `🟢低吸买点`；④ 单板块硬限 `≤2` 席 + `+8分` 滞回防抖。
 
 > **盘前策略接入**：若用户刚粘贴了新的“明日盘前策略 / 大盘支撑压力 / 情绪先锋”，先调用 `ai.sentiment_anchor_engine.parse_premarket_strategy(raw_text, use_ai=True, save=True)` 保存，随后再运行 `live_snapshot.py` 即可自动实时核验盘前锚定兑现情况。
 

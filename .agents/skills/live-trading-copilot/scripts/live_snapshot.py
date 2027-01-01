@@ -45,6 +45,7 @@ from monitor.sector_clock import (
     overlay_live_market_clock,
     run_unified_mode1_screener,
 )
+from monitor.top8_funnel_engine import run_inner_top8_tick, run_outer_funnel_step
 from monitor.watchlist_bus import list_watch_radar_live
 
 
@@ -191,8 +192,51 @@ def main() -> None:
     parser.add_argument("--eod-live-bar", action="store_true", help="尾盘准日K模式（拼接全主板今日实时行情重算）")
     parser.add_argument("--focus", type=str, default="", help="额外重点盯盘/持仓代码，逗号分隔如 603000,003040")
     parser.add_argument("--skip-auction", action="store_true", help="跳过集合竞价Top20扫描以进一步提速")
+    parser.add_argument("--top8-outer", action="store_true", help="仅跑外圈全母池(60~90只)优胜劣汰锁定Top8靶心+实盘持仓置顶")
+    parser.add_argument("--top8-tick", action="store_true", help="仅跑内圈Top8+实盘持仓极速高频盯盘(~0.3s)")
     parser.add_argument("--quote-source", type=str, default="tencent", choices=["tencent", "tdx"])
     args = parser.parse_args()
+
+    # 专享双频 Top 8 极速模式（供盘中 20s / 60s 哨兵直接调用）
+    if args.top8_outer or args.top8_tick:
+        res = (
+            run_outer_funnel_step(quote_source=args.quote_source, exclude_large=args.exclude_large)
+            if args.top8_outer
+            else run_inner_top8_tick()
+        )
+        print(
+            f"=== 🎯 TOP8 DYNAMIC FUNNEL ({res.get('mode')}) {res.get('captured_at')} "
+            f"· 耗时 {res.get('elapsed_s')}s | {res.get('phase_label')} ==="
+        )
+        print(
+            f"  母池:{res.get('mother_count', '-')} | ⚓起飞锚定:{res.get('anchor_count', 0)} | "
+            f"⏳放量异动等回踩:{res.get('pulse_watch_count', 0)} | 🔻已淘汰:{res.get('eliminated_count', 0)}"
+        )
+        if res.get("alerts"):
+            print("\n🚨 [触发动作建议]")
+            for al in res["alerts"]:
+                print(f"  * {al}")
+        print("\n[🛡️ 实盘持仓独立置顶监控（不占 Top 8 名额）]")
+        _print_table(
+            res.get("holdings_df", pd.DataFrame()),
+            ["动作建议", "symbol", "名称", "现价", "涨跌(%)", "分时均价", "偏均(%)", "成本价", "浮盈(%)", "防守位", "目标位", "成交额(亿)"],
+            max_rows=10,
+        )
+        print("\n[🎯 恒定 Top 8 新机会高频靶心（≤8只 · 同板块限2席 · 放量异动等回踩）]")
+        _print_table(
+            res.get("top8_df", pd.DataFrame()),
+            ["信号状态", "战斗力分", "在位保护", "symbol", "名称", "主线板块", "锚定协同", "现价", "涨跌(%)", "分时均价", "偏均(%)", "实时量比", "防守位", "成交额(亿)"],
+            max_rows=8,
+        )
+        adf = res.get("anchor_df", pd.DataFrame())
+        if isinstance(adf, pd.DataFrame) and not adf.empty:
+            print("\n[⚓ 起飞锚定栏（已封板/涨≥6.8% 不追高，仅用于协同激活同板块高分辨识度）]")
+            _print_table(adf, ["symbol", "name", "theme", "pct", "amt_yi"], max_rows=10)
+        if res.get("new_events"):
+            print("\n[🔄 本轮优胜劣汰变动]")
+            for ev in res["new_events"]:
+                print(f"  {ev}")
+        return
 
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     print(f"================ 📡 LIVE TRADING COPILOT SNAPSHOT ({now_str}) ================")

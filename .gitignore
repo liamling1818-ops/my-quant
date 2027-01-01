@@ -14,6 +14,7 @@ __pycache__/
 data/
 logs/
 output/
+state/top8_funnel_state.json
 *.db
 *.sqlite
 *.sqlite3

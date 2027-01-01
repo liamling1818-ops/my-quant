@@ -32,6 +32,7 @@ from monitor.sector_clock import (
     run_three_scenarios_scanner,
     run_unified_mode1_screener,
 )
+from monitor.top8_funnel_engine import run_inner_top8_tick, run_outer_funnel_step
 from monitor.watchlist_bus import push_to_watch_radar
 from quant.export_image import render_picks_summary_png
 
@@ -469,13 +470,128 @@ def render_mode1_unified_panel(
 
         # === 所有选股表格全部收纳在同一排 Tab 中一键切换（零向下滚动！） ===
         qlib_top30 = qlib_latest.get("top30") or []
-        tab_main, tab_bign, tab_lc, tab_dragon, tab_qlib_ai = st.tabs([
+        top8_cached = st.session_state.get("top8_funnel_res") or {}
+        top8_n = len(top8_cached.get("top8_df", pd.DataFrame())) if isinstance(top8_cached, dict) else 0
+        tab_top8, tab_main, tab_bign, tab_lc, tab_dragon, tab_qlib_ai = st.tabs([
+            f"🎯 Top8高频靶心 ({top8_n}/8)",
             f"🌟 主榜优序 Top ({len(df_m1)})",
             f"📈 大N拐头雷达 ({len(bn_df)})",
             f"🏛️ 大市值中军 ({len(lc_df)})",
             f"🐉 妖股弱转强 ({len(ddf)})",
             f"🤖 Qlib AI选股 ({len(qlib_top30)})",
         ])
+
+        with tab_top8:
+            st.caption(
+                "🎯 **双频优胜劣汰漏斗（持仓单列置顶 · Top 8 纯盯可买新机会）**："
+                "外圈 60s 扫全部扩容母池（60~90只），**起飞股（≥+6.8%/涨停）自动转⚓板块锚定、不追飞，反向激活同板块高分辨识度补涨**；"
+                "**放量异动股绝不追尖峰，先标『⏳放量异动·等缩量回踩』，回踩分时均价企稳才亮买点绿灯**；同板块硬限 ≤2 席 + 滞回防抖(+8分)。"
+            )
+            tc1, tc2, tc3, tc4 = st.columns([1.3, 1.3, 1.1, 1.3])
+            run_t8_outer = tc1.button("🔄 外圈全池优胜劣汰", type="primary", use_container_width=True, key="t8_outer_btn")
+            run_t8_inner = tc2.button("⚡ 内圈Top8极速盯盘", use_container_width=True, key="t8_inner_btn")
+            auto_t8 = tc3.toggle("🟢 20s高频盯Top8", value=False, key="t8_auto_20s")
+            force_t8_pool = tc4.checkbox("重建母池底座", value=False, key="t8_force_mother")
+
+            def _render_top8_body(do_outer: bool = False, do_inner: bool = False) -> None:
+                if do_outer or ("top8_funnel_res" not in st.session_state):
+                    with st.spinner("正在执行全母池优胜劣汰 & 锚定起飞/异动回踩状态机..."):
+                        st.session_state["top8_funnel_res"] = run_outer_funnel_step(
+                            quote_source=quote_src,
+                            exclude_large=bool(only_small_cap),
+                            force_refresh_mother=bool(force_t8_pool),
+                            m1_res_override=m1_res if not force_t8_pool else None,
+                        )
+                elif do_inner:
+                    st.session_state["top8_funnel_res"] = run_inner_top8_tick()
+
+                t8 = st.session_state.get("top8_funnel_res") or {}
+                if not t8.get("ok"):
+                    st.warning("Top 8 靶心尚未初始化，请点击上方「🔄 外圈全池优胜劣汰」。")
+                    return
+
+                st.caption(
+                    f"⏱️ `{t8.get('captured_at', '-')}` ({t8.get('elapsed_s', 0)}s) · **{t8.get('phase_label', '')}** · "
+                    f"母池 `{t8.get('mother_count', '-')}`只 ｜ ⚓起飞锚定 `{t8.get('anchor_count', 0)}`只 ｜ "
+                    f"⏳异动等回踩 `{t8.get('pulse_watch_count', 0)}`只 ｜ 🔻已淘汰 `{t8.get('eliminated_count', 0)}`只"
+                )
+                t8_alerts = t8.get("alerts") or []
+                if t8_alerts:
+                    st.error("🚨 **当下触发动作**：\n\n" + "\n".join(f"- {a}" for a in t8_alerts[:6]))
+
+                # 1) 实盘持仓单独置顶（不占 Top 8 名额）
+                h_df: pd.DataFrame = t8.get("holdings_df", pd.DataFrame())
+                if isinstance(h_df, pd.DataFrame) and not h_df.empty:
+                    st.markdown(f"**🛡️ 实盘持仓独立置顶监控（{len(h_df)} 只 · 不占 Top 8 名额）**")
+                    st.dataframe(h_df, use_container_width=True, hide_index=True, height=min(220, 44 + 35 * len(h_df)))
+
+                # 2) 恒定 <= 8 只新机会高频靶心（支持点击直接展开 K 线）
+                c_df: pd.DataFrame = t8.get("top8_df", pd.DataFrame())
+                st.markdown(f"**🎯 恒定 Top 8 新买机会高频靶心（当前 {len(c_df)}/8 只 · 单板块限 ≤2 席）**")
+                if isinstance(c_df, pd.DataFrame) and not c_df.empty:
+                    ev_t8 = st.dataframe(
+                        c_df,
+                        use_container_width=True,
+                        hide_index=True,
+                        height=min(360, 46 + 36 * len(c_df)),
+                        on_select="rerun",
+                        selection_mode="single-row",
+                        key="t8_top8_df",
+                    )
+                    t8_sel = (ev_t8.get("selection") or {}).get("rows") or []
+                    t8_idx = t8_sel[-1] if t8_sel else 0
+                    if 0 <= t8_idx < len(c_df):
+                        pick_t8 = c_df.iloc[t8_idx].to_dict()
+                        tk1, tk2, tk3 = st.columns([2.2, 1.0, 1.2])
+                        tk1.caption(
+                            f"已选靶心：**{pick_t8.get('名称', '')} ({pick_t8.get('symbol', '')})** ｜ "
+                            f"{pick_t8.get('主线板块', '')} ｜ {pick_t8.get('信号状态', '')} ｜ {pick_t8.get('锚定协同', '')}"
+                        )
+                        t8_days = tk2.selectbox("周期", options=[60, 90, 120, 250], index=2, format_func=lambda x: f"近 {x} 日", key="t8_kline_days")
+                        if tk3.button(f"➕ 加入盯盘 {pick_t8.get('名称', '')}", use_container_width=True, key=f"t8_push_{pick_t8.get('symbol', '')}"):
+                            push_to_watch_radar(
+                                symbol=str(pick_t8.get("symbol", "")),
+                                name=str(pick_t8.get("名称", "")),
+                                source_strategy=f"Top8高频靶心 | {pick_t8.get('信号状态', '')}",
+                                buy_price=float(pick_t8.get("分时均价") or pick_t8.get("现价") or 0),
+                                defense_price=float(pick_t8.get("防守位") or 0),
+                                target_price=float(pick_t8.get("目标位") or 0),
+                            )
+                            st.toast(f"已推送 {pick_t8.get('名称', '')} 到 AI 盯盘队列")
+                        render_kline_fn(
+                            symbol=str(pick_t8.get("symbol", "")),
+                            name=str(pick_t8.get("名称", "")),
+                            buy_price=float(pick_t8.get("分时均价") or pick_t8.get("现价") or 0),
+                            defense_price=float(pick_t8.get("防守位") or 0),
+                            target_price=float(pick_t8.get("目标位") or 0),
+                            days=int(t8_days),
+                        )
+                else:
+                    st.info("当前时段暂无符合全部风控门槛的新机会标的，空仓等待也是纪律。")
+
+                # 3) ⚓起飞锚定榜 & 🔄优胜劣汰日志（折叠不占屏）
+                a_df: pd.DataFrame = t8.get("anchor_df", pd.DataFrame())
+                ev_log = t8.get("event_log") or []
+                if (isinstance(a_df, pd.DataFrame) and not a_df.empty) or ev_log:
+                    with st.expander(f"⚓ 起飞锚定主线 ({len(a_df) if isinstance(a_df, pd.DataFrame) else 0}只) & 🔄 本日优胜劣汰日志 ({len(ev_log)}条)", expanded=False):
+                        if isinstance(a_df, pd.DataFrame) and not a_df.empty:
+                            st.markdown("**⚓ 已起飞转锚定股（不追高，仅用于激活同板块高分辨识度补涨）**")
+                            st.dataframe(a_df, use_container_width=True, hide_index=True, height=min(200, 42 + 34 * len(a_df)))
+                        if ev_log:
+                            st.markdown("**🔄 最近晋级 / 淘汰 / 放量异动入镜记录**")
+                            st.code("\n".join(ev_log[-12:]), language="text")
+
+            if auto_t8:
+                @st.fragment(run_every=20)
+                def _auto_t8_frag() -> None:
+                    # 每第 3 轮（约 60s）自动执行外圈优胜劣汰，其余轮执行 0.3s 内圈极速盯盘
+                    cnt = int(st.session_state.get("t8_tick_cnt") or 0) + 1
+                    st.session_state["t8_tick_cnt"] = cnt
+                    _render_top8_body(do_outer=(cnt % 3 == 1), do_inner=(cnt % 3 != 1))
+
+                _auto_t8_frag()
+            else:
+                _render_top8_body(do_outer=run_t8_outer, do_inner=run_t8_inner)
 
         with tab_main:
             if df_m1.empty:
