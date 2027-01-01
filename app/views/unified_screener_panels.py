@@ -355,7 +355,7 @@ def render_mode1_unified_panel(
         help="开启后每 60 秒按实时盘口与板块强弱全池动态重排",
     )
     hide_broken = c5.checkbox("🙈 隐藏破位", value=False, key="m1_hide_broken")
-    top_n_m1 = c6.number_input("条数", min_value=6, max_value=12, value=8, step=2, key="m1_top_n")
+    top_n_m1 = c6.number_input("条数", min_value=8, max_value=30, value=20, step=2, key="m1_top_n")
     max_z_m1 = c7.slider("控高(Z)", min_value=1.0, max_value=2.2, value=1.5, step=0.1, key="m1_max_z")
     quote_src = "tencent" if "腾讯" in str(st.session_state.get("s3_quote_src", "腾讯")) else "tdx"
 
@@ -442,7 +442,7 @@ def render_mode1_unified_panel(
         m2_cached = st.session_state.get("m2_scan_res") or {}
         m2_df_all = m2_cached.get("df") if isinstance(m2_cached, dict) else None
         if isinstance(m2_df_all, pd.DataFrame) and not m2_df_all.empty and "选股分层" in m2_df_all.columns:
-            m2_sub = m2_df_all[m2_df_all["选股分层"].astype(str).str.contains("早盘热板", na=False)].head(5)
+            m2_sub = m2_df_all[m2_df_all["选股分层"].astype(str).str.contains("早盘热板", na=False)].head(12)
             if not m2_sub.empty:
                 exp_sections.append(("模式二·盘中主攻", m2_sub, "#10B981"))
 
@@ -529,7 +529,7 @@ def render_mode1_unified_panel(
                         cdf,
                         use_container_width=True,
                         hide_index=True,
-                        height=min(430, 46 + 36 * len(cdf)),
+                        height=min(580, 46 + 36 * len(cdf)),
                         on_select="rerun",
                         selection_mode="multi-row",
                         column_config={"四维拆解 & 出场纪律": st.column_config.TextColumn("四维拆解 & 出场纪律", width="large")},

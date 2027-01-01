@@ -2685,15 +2685,15 @@ def _compute_live_theme_temperature(
 
 def run_unified_mode1_screener(
     quote_source: str = "tencent",
-    top_n: int = 8,
-    max_per_tag: int = 3,
-    max_per_theme: int = 2,
-    max_dragon: int = 15,
-    max_bign_radar: int = 10,
+    top_n: int = 20,
+    max_per_tag: int = 6,
+    max_per_theme: int = 4,
+    max_dragon: int = 25,
+    max_bign_radar: int = 20,
     max_stretch_z: float = 1.5,
     exclude_symbols: set[str] | None = None,
     large_cap_yi: float = 300.0,
-    max_large_cap: int = 3,
+    max_large_cap: int = 10,
     exclude_large_from_main: bool = False,
     use_live_bar: bool = False,
 ) -> dict[str, Any]:
@@ -3174,8 +3174,8 @@ def run_unified_mode1_screener(
     main_cand["_is_fake_break"] = False
     main_cand["tag_rk"] = main_cand.groupby("类型标签")["static_score"].rank(ascending=False, method="first")
     # 盘中或「去掉大中军重排」时均扩大预捞候选池，确保踢掉 >=300亿 中军后仍有充足中小盘优质股递补满 Top N！
-    pool_limit = max(top_n + 72, 80) if has_live_market else (max(top_n * 5, 70) if exclude_large_from_main else max(top_n + 24, 36))
-    per_tag_pre = max(max_per_tag + 15, 20) if has_live_market else (max(max_per_tag * 4, 16) if exclude_large_from_main else max(max_per_tag + 5, 10))
+    pool_limit = max(top_n + 90, 120) if has_live_market else (max(top_n * 5, 110) if exclude_large_from_main else max(top_n + 45, 70))
+    per_tag_pre = max(max_per_tag + 18, 25) if has_live_market else (max(max_per_tag * 4, 24) if exclude_large_from_main else max(max_per_tag + 8, 16))
     main_sel = main_cand[main_cand["tag_rk"] <= per_tag_pre].sort_values("static_score", ascending=False).head(pool_limit).copy()
 
     fake_sel = pd.DataFrame()
@@ -3185,14 +3185,14 @@ def run_unified_mode1_screener(
         fake_sel["_is_fake_break"] = True
         main_sel = pd.concat([main_sel, fake_sel], ignore_index=True)
 
-    # 独立「📈自适应大N拐头雷达池」：盘中先捞 Top 30，叠加当日实时板块强弱+承接重排后再取 Top max_bign_radar
-    bign_pre_cap = max(max_bign_radar + 20, 30) if has_live_market else (max_bign_radar + 4)
+    # 独立「📈自适应大N拐头雷达池」：盘中先捞 Top 40，叠加当日实时板块强弱+承接重排后再取 Top max_bign_radar
+    bign_pre_cap = max(max_bign_radar + 20, 40) if has_live_market else max(max_bign_radar + 8, 28)
     bign_pool = fdf[fdf["is_bign_turn"] & (fdf["bign_score"] >= 60.0)].sort_values("bign_score", ascending=False)
     bign_keep_idx: list[int] = []
     bign_th_cnt: dict[str, int] = {}
     for _bi, _br in bign_pool.iterrows():
         _bth = str(_br["theme"])
-        if bign_th_cnt.get(_bth, 0) >= (6 if has_live_market else 3):
+        if bign_th_cnt.get(_bth, 0) >= (8 if has_live_market else 5):
             continue
         bign_keep_idx.append(_bi)
         bign_th_cnt[_bth] = bign_th_cnt.get(_bth, 0) + 1
@@ -3200,7 +3200,7 @@ def run_unified_mode1_screener(
             break
     bign_sel = bign_pool.loc[bign_keep_idx].copy() if bign_keep_idx else pd.DataFrame()
 
-    dragon_pre_cap = max(max_dragon + 8, 25) if has_live_market else max(max_dragon + 3, 18)
+    dragon_pre_cap = max(max_dragon + 10, 35) if has_live_market else max(max_dragon + 5, 30)
     dragon_sel = fdf[m_dragon].sort_values(["prev3_zt", "amt20", "static_score"], ascending=[False, False, False]).head(dragon_pre_cap).copy()
 
     # 盘中顺带抽样各主线流动性前 10 只代表股，0 积分一次批量测算「实时板块体温（强共振/中性/偏弱）」
@@ -3424,13 +3424,13 @@ def run_unified_mode1_screener(
                     break
         out_df = sm_pool.loc[keep_idx].sort_values(["综合分", "日K底分"], ascending=[False, False]).reset_index(drop=True) if keep_idx else pd.DataFrame()
 
-        # 独立大市值中军精选池（不占主榜名额，每板块最多 2 只，挑最优秀的 Top max_large_cap）
+        # 独立大市值中军精选池（不占主榜名额，每板块最多 3 只，挑最优秀的 Top max_large_cap）
         if not lc_pool.empty and max_large_cap > 0:
             lc_keep = []
             lc_theme_cnt: dict[str, int] = {}
             for idx_r, row_r in lc_pool.iterrows():
                 th_r = str(row_r["主线板块"])
-                if lc_theme_cnt.get(th_r, 0) >= 2:
+                if lc_theme_cnt.get(th_r, 0) >= 3:
                     continue
                 lc_keep.append(idx_r)
                 lc_theme_cnt[th_r] = lc_theme_cnt.get(th_r, 0) + 1
@@ -3697,7 +3697,7 @@ def run_unified_mode1_screener(
             bign_radar_df = attach_risk_shield(bign_radar_df, symbol_col="symbol", hide_danger=True, check_earnings_online=False)
         except Exception:
             pass
-        # 全池重排后按每板块最多 3 只精选 Top max_bign_radar（若勾选「去掉大中军重排」，同步剔除 >=300亿 中军让弹性大N递补）
+        # 全池重排后按每板块最多 5 只精选 Top max_bign_radar（若勾选「去掉大中军重排」，同步剔除 >=300亿 中军让弹性大N递补）
         if exclude_large_from_main and large_cap_yi > 0 and "总市值(亿)" in bign_radar_df.columns:
             bign_radar_df = bign_radar_df[bign_radar_df["总市值(亿)"].fillna(0.0) < float(large_cap_yi)].copy()
         bign_radar_df = bign_radar_df.sort_values(["大N评分", "日K大N分"], ascending=[False, False]).reset_index(drop=True)
@@ -3705,7 +3705,7 @@ def run_unified_mode1_screener(
         b_th_final: dict[str, int] = {}
         for _bi2, _br2 in bign_radar_df.iterrows():
             _t2 = str(_br2["主线板块"])
-            if b_th_final.get(_t2, 0) >= 3:
+            if b_th_final.get(_t2, 0) >= 5:
                 continue
             b_final_idx.append(_bi2)
             b_th_final[_t2] = b_th_final.get(_t2, 0) + 1

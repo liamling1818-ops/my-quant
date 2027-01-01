@@ -186,7 +186,7 @@ def _print_table(df: pd.DataFrame, cols: list[str], max_rows: int = 10) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="live-trading-copilot 0积分全维实时盘面采集器")
-    parser.add_argument("--top-n", type=int, default=10, help="模式一主榜条数（默认10）")
+    parser.add_argument("--top-n", type=int, default=20, help="模式一主榜条数（默认20）")
     parser.add_argument("--exclude-large", action="store_true", help="去掉 >=300亿 大中军重排")
     parser.add_argument("--eod-live-bar", action="store_true", help="尾盘准日K模式（拼接全主板今日实时行情重算）")
     parser.add_argument("--focus", type=str, default="", help="额外重点盯盘/持仓代码，逗号分隔如 603000,003040")
@@ -244,7 +244,9 @@ def main() -> None:
     m1 = run_unified_mode1_screener(
         quote_source=args.quote_source,
         top_n=args.top_n,
-        max_dragon=15,
+        max_dragon=25,
+        max_bign_radar=20,
+        max_large_cap=10,
         exclude_large_from_main=args.exclude_large,
         use_live_bar=args.eod_live_bar,
     )
@@ -268,14 +270,14 @@ def main() -> None:
     _print_table(
         m1.get("bign_radar_df", pd.DataFrame()),
         ["分层", "板块体温", "大N评分", "盘中承接状态", "symbol", "name", "主线板块", "首阳拐头", "现价", "涨跌(%)", "分时均价", "建议防守位"],
-        max_rows=10,
+        max_rows=20,
     )
 
     print(f"\n[4C] 🐉 妖股弱转强观察池 ({len(m1.get('dragon_df', []))})")
     _print_table(
         m1.get("dragon_df", pd.DataFrame()),
         ["执行指令", "板块体温", "竞价核验状态", "symbol", "name", "主线板块", "开盘(%)", "现价", "涨跌(%)", "建议防守位"],
-        max_rows=15,
+        max_rows=25,
     )
 
     # 3. 集合竞价涨幅 Top 20（策略打分版）
